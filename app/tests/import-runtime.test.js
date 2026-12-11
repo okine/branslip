@@ -12,6 +12,7 @@ import {
   branchTitle,
   countEntries,
   isTransientFailureBranch,
+  buildUserMessageAggregate,
 } from '../import-runtime.js';
 
 /* ============================================================
@@ -741,3 +742,26 @@ test('previewText：贴纸语法换成 [贴纸]', () => {
   assert.equal(pv, '[图片]');
   assert.equal(previewText(':::sticker 💖:::', 60), '💖');
 });
+
+
+test('buildUserMessageAggregate：只取用户消息最多的主路径，忽略分支', () => {
+  const at = (n) => 1700000000000 + n;
+  const u = (n, text) => ({ id: 'u' + n, text, createdAt: at(n), _role: 'user' });
+  const a = (n, text) => ({ id: 'a' + n, text, createdAt: at(n), _role: 'assistant' });
+  const short = {
+    title: '短对话', sourceId: 'short',
+    root: { entries: [u(1, '短1'), a(2, '答'), u(3, '短2')], branches: [] },
+  };
+  const long = {
+    title: '长对话', sourceId: 'long',
+    root: {
+      entries: [u(10, '长1'), a(11, '答'), u(12, '长2'), a(13, '答'), u(14, '长3')],
+      branches: [{ entries: [u(20, '分支1'), a(21, '答'), u(22, '分支2')] }],
+    },
+  };
+  const agg = buildUserMessageAggregate([short, long]);
+  assert.equal(agg.title, '长对话 · 用户消息');
+  assert.equal(agg.root.entries.length, 3);
+  assert.deepEqual(agg.root.entries.map(e => e.text), ['长1', '长2', '长3']);
+  assert.equal(agg.sourceId, 'long:user');
+});

@@ -43,7 +43,7 @@ function parseJSON(text) {
   catch (e) { throw new Error('不是合法的 JSON：' + e.message); }
 
   if (Array.isArray(v)) return v;
-  if (v && typeof v === 'object' && Array.isArray(v.messages)) return [v];
+  if (v && typeof v === 'object' && v.chatInfo && Array.isArray(v.messages)) return [v];
   throw new Error('不是 QQChatExporter 导出的格式');
 }
 
@@ -172,7 +172,8 @@ export function parseQQExport(jsonText) {
   for (const data of arr) {
     if (!data || typeof data !== 'object') continue;
 
-    const chatInfo = data.chatInfo || {};
+    if (!data.chatInfo || typeof data.chatInfo !== 'object') continue;
+    const chatInfo = data.chatInfo;
     const messages = Array.isArray(data.messages) ? data.messages : [];
 
     if (!messages.length) {

@@ -34,6 +34,9 @@ import { openModal, closeModal, toast } from './ui.js';
  *   search        {boolean}            显示"搜索话题名"输入框
  *   onPick        {(id) => void}       single：点一行时调用
  *   onPickMulti   {(ids) => void}      multi：确认时调用
+ *   optionLabel   {string}             多选底部附加复选框
+ *   optionHint    {string}             复选框说明
+ *   onPickMulti   {(ids, option) => void} multi：确认时调用，第二参数是复选框状态
  */
 export function openTopicPicker(opts) {
   opts = opts || {};
@@ -69,9 +72,15 @@ export function openTopicPicker(opts) {
       '</div>'
     : '';
 
+  const optionHtml = opts.optionLabel
+    ? '<label class="picker-option"><input type="checkbox" data-picker-option>' +
+      '<span>' + esc(opts.optionLabel) +
+      (opts.optionHint ? '<small>' + esc(opts.optionHint) + '</small>' : '') +
+      '</span></label>'
+    : '';
   const md = openModal(
     '<h3>' + esc(title) + '</h3>' + hintHtml + searchHtml + toolsHtml +
-    '<div class="picker"></div>' +
+    '<div class="picker"></div>' + optionHtml +
     '<div class="modal-btns">' +
       '<button class="m-btn ghost" data-close>取消</button>' + okBtn +
     '</div>');
@@ -234,8 +243,10 @@ export function openTopicPicker(opts) {
     okEl.addEventListener('click', () => {
       const ids = [...selected];
       if (!ids.length) { toast('至少选一个话题'); return; }
+      const opt = md.querySelector('[data-picker-option]');
+      const optionValue = !!(opt && opt.checked);
       closeModal();
-      if (opts.onPickMulti) opts.onPickMulti(ids);
+      if (opts.onPickMulti) opts.onPickMulti(ids, optionValue);
     });
   }
 

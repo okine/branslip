@@ -366,6 +366,13 @@ document.addEventListener('click', e => {
   if (q) { q.classList.toggle('expanded'); return; }
 
   /* ── 6. #标签 / 快捷标记 → 左栏搜索 ── */
+  const sq = e.target.closest('[data-search]');
+  if (sq) {
+    if (Store.ui.merged) exitMerge();
+    setQuery(sq.dataset.search);
+    return;
+  }
+
   const tg = e.target.closest('.md-tag,.quick-tag');
   if (tg) {
     const tag = tg.dataset.tag || (tg.textContent.startsWith('#') ? tg.textContent.slice(1) : '');

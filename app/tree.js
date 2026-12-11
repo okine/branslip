@@ -121,6 +121,9 @@ export function select(id, opts) {
     }
     closeSide();
     D.refreshPreview();
+    /* 同一话题被再次点开时，如果主区还停在空白/旧占位，补一次渲染。 */
+    const _box = $('#entries');
+    if (_box && !_box.querySelector('.entry-row')) renderEntries();
     if (opts.anchor) {
       if (!opts.skipHistory) {
         const sc = $('#entriesScroll');
@@ -418,16 +421,17 @@ export function startCreate(parentId) {
  * 拖拽移动话题
  * ============================================================ */
 
-let dragCtx = null, ghost = null, dropLine = null, armExpand = null;
+let dragCtx = null, ghost = null, dropLine = null, dropRow = null, armExpand = null;
 let autoScrollRaf = null, autoScrollDir = 0;
 
 function startAutoScroll(dir) {
-  if (autoScrollDir === dir) return;
+  if (!dir) return;
+  if (autoScrollDir === dir && autoScrollRaf) return;
+  if (autoScrollRaf) { cancelAnimationFrame(autoScrollRaf); autoScrollRaf = null; }
   autoScrollDir = dir;
-  if (autoScrollRaf) return;
   const step = () => {
     if (!autoScrollDir || !dragCtx) { autoScrollRaf = null; autoScrollDir = 0; return; }
-    treeBox.scrollTop += autoScrollDir * 8;
+    treeBox.scrollTop += autoScrollDir * 12;
     if (dragCtx.lastX != null) hitTest(dragCtx.lastX, dragCtx.lastY);
     autoScrollRaf = requestAnimationFrame(step);
   };
@@ -439,62 +443,158 @@ function stopAutoScroll() {
   if (autoScrollRaf) { cancelAnimationFrame(autoScrollRaf); autoScrollRaf = null; }
 }
 
+function clearArmExpand() {
+  if (armExpand) { clearTimeout(armExpand.t); armExpand = null; }
+}
+
 function clearDropFx() {
-  document.querySelectorAll('.drop-inside').forEach(r => r.classList.remove('drop-inside'));
+  if (dropRow) { dropRow.classList.remove('drop-inside'); dropRow = null; }
   if (dropLine) dropLine.style.display = 'none';
   if (ghost) ghost.classList.remove('nodrop');
-  if (armExpand) { clearTimeout(armExpand.t); armExpand = null; }
+}
+function setDragHint(text, bad) {
+  if (!ghost) return;
+  const hint = ghost.querySelector('.drag-hint');
+  if (hint) hint.textContent = text || '';
+  ghost.classList.toggle('nodrop', !!bad);
+}
+
+function destinationOf(drop, id) {
+  if (!drop) return null;
+  if (drop.pos === 'inside') {
+    const p = drop.targetId === '__root__' ? Store.root : findNode(drop.targetId);
+    if (!p) return null;
+    return { parent: p, index: p.children.length, pos: 'inside', targetId: drop.targetId };
+  }
+  const t = findNode(drop.targetId);
+  if (!t) return null;
+  const p = findParent(t.id);
+  if (!p) return null;
+  const idx = p.children.indexOf(t);
+  if (idx < 0) return null;
+  return { parent: p, index: idx + (drop.pos === 'after' ? 1 : 0), pos: drop.pos, targetId: drop.targetId };
+}
+
+function isNoopDestination(id, dest) {
+  const n = findNode(id);
+  const oldP = findParent(id);
+  if (!n || !oldP || !dest || dest.parent !== oldP) return false;
+  const old = oldP.children.map(x => x.id);
+  const rest = old.filter(x => x !== id);
+  let at = dest.index;
+  if (dest.pos === 'inside') at = rest.length;
+  else if (at > old.indexOf(id)) at--;
+  const next = rest.slice();
+  next.splice(at, 0, id);
+  return next.every((v, k) => v === old[k]);
+}
+
+/* 判断释放点是否还在原始行里 */
+function inRect(cx, cy, r) {
+  return !!r && cx >= r.left && cx <= r.right && cy >= r.top && cy <= r.bottom;
+}
+
+/* 用 elementFromPoint 命中行，避免每次 pointermove 遍历整棵树。
+   #dropLine 和 ghost 都是 pointer-events:none，不会挡住行。 */
+function rowAtPoint(cx, cy) {
+  const el = document.elementFromPoint(cx, cy);
+  const row = el && el.closest ? el.closest('.node-row') : null;
+  if (!row || !treeBox.contains(row) || row.classList.contains('creating')) return null;
+  const b = row.getBoundingClientRect();
+  if (cy < b.top || cy >= b.bottom) return null;
+  return { r: row, b };
+}
+function rowForId(id) {
+  const safe = String(id).replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+  return treeBox.querySelector('.node-row[data-id="' + safe + '"]');
 }
 
 function hitTest(cx, cy) {
   clearDropFx();
-  let hit = null;
-  for (const r of treeBox.querySelectorAll('.node-row')) {
-    if (r.classList.contains('creating')) continue;
-    const b = r.getBoundingClientRect();
-    if (cy >= b.top && cy < b.bottom) { hit = { r, b }; break; }
-  }
+  let hit = rowAtPoint(cx, cy);
+
   if (!hit) {
     const tb = treeBox.getBoundingClientRect();
     if (cx >= tb.left && cx < tb.right && cy >= tb.top && cy < tb.bottom) {
       const rows = treeBox.querySelectorAll('.node-row');
       const lastRow = rows[rows.length - 1];
-      if (lastRow) {
-        const lb = lastRow.getBoundingClientRect();
-        if (cy >= lb.bottom - 2) {
-          dragCtx.drop = { targetId: '__root__', pos: 'inside' };
-          dropLine.style.display = 'block';
-          dropLine.style.left = (tb.left + 16) + 'px';
-          dropLine.style.width = (tb.width - 32) + 'px';
-          dropLine.style.top = (lb.bottom + 2) + 'px';
-          return;
-        }
-      } else {
+      const bottom = lastRow ? lastRow.getBoundingClientRect().bottom : tb.top + 6;
+      if (!lastRow || cy >= bottom - 2) {
+        clearArmExpand();
         dragCtx.drop = { targetId: '__root__', pos: 'inside' };
+        setDragHint('移到根级', false);
         dropLine.style.display = 'block';
         dropLine.style.left = (tb.left + 16) + 'px';
         dropLine.style.width = (tb.width - 32) + 'px';
-        dropLine.style.top = (tb.top + 6) + 'px';
+        dropLine.style.top = (bottom + 2) + 'px';
         return;
       }
     }
-    dragCtx.drop = null; ghost.classList.add('nodrop'); return;
+    clearArmExpand();
+    dragCtx.drop = null;
+    setDragHint('松开取消', true);
+    return;
   }
+
   const targetId = hit.r.dataset.id;
-  const self = findNode(dragCtx.id), target = findNode(targetId);
-  const bad = (targetId === dragCtx.id) || isDesc(self, target);
-  if (bad) { dragCtx.drop = null; ghost.classList.add('nodrop'); return; }
-  const rel = (cy - hit.b.top) / hit.b.height;
-  const pos = rel < 0.28 ? 'before' : rel > 0.72 ? 'after' : 'inside';
+  const self = findNode(dragCtx.id);
+  const target = findNode(targetId);
+  if (!self || !target) {
+    clearArmExpand();
+    dragCtx.drop = null;
+    setDragHint('松开取消', true);
+    return;
+  }
+  if (targetId === dragCtx.id || isDesc(self, target)) {
+    clearArmExpand();
+    dragCtx.drop = null;
+    setDragHint('不能放到这里', true);
+    return;
+  }
+
+  /* 上下区域按行高动态计算；边界附近保留上次类型，避免抖一下就变。 */
+  const h = Math.max(1, hit.b.height);
+  const band = Math.max(7, Math.min(20, h * 0.28));
+  const prev = dragCtx.drop && dragCtx.drop.targetId === targetId
+    ? dragCtx.drop.pos : null;
+  let pos;
+  if (prev === 'before' && cy < hit.b.top + band + 5) pos = 'before';
+  else if (prev === 'after' && cy > hit.b.bottom - band - 5) pos = 'after';
+  else if (prev === 'inside' && cy > hit.b.top + band - 4 &&
+           cy < hit.b.bottom - band + 4) pos = 'inside';
+  else if (cy < hit.b.top + band) pos = 'before';
+  else if (cy > hit.b.bottom - band) pos = 'after';
+  else pos = 'inside';
+
   if (pos === 'inside') {
+    dropRow = hit.r;
     hit.r.classList.add('drop-inside');
-    if (Store.collapsed.has(pOf(target)) && (!armExpand || armExpand.id !== targetId)) {
-      armExpand = {
-        id: targetId,
-        t: setTimeout(() => { Store.collapsed.delete(pOf(target)); D.savePrefs(); renderTree(); }, 650),
-      };
+    setDragHint('移到「' + target.title + '」里面', false);
+    if (Store.collapsed.has(pOf(target))) {
+      if (!armExpand || armExpand.id !== targetId) {
+        clearArmExpand();
+        armExpand = {
+          id: targetId,
+          t: setTimeout(() => {
+            armExpand = null;
+            Store.collapsed.delete(pOf(target));
+            D.savePrefs();
+            renderTree();
+            if (dragCtx && dragCtx.lastX != null) {
+              requestAnimationFrame(() => {
+                if (dragCtx) hitTest(dragCtx.lastX, dragCtx.lastY);
+              });
+            }
+          }, 650),
+        };
+      }
+    } else {
+      clearArmExpand();
     }
   } else {
+    clearArmExpand();
+    setDragHint(target.title ? ('插入到「' + target.title + '」' +
+      (pos === 'before' ? '前面' : '后面')) : '插入', false);
     dropLine.style.display = 'block';
     dropLine.style.left = (hit.b.left + 22) + 'px';
     dropLine.style.width = (hit.b.width - 32) + 'px';
@@ -503,8 +603,9 @@ function hitTest(cx, cy) {
   dragCtx.drop = { targetId, pos };
 }
 
+
 /* 触屏拖拽要按住这么久才算"要拖"（手指滑走就当没按） */
-const DRAG_HOLD_MS = 1500;
+const DRAG_HOLD_MS = 450;
 let dragHoldTimer = null;
 
 treeBox.addEventListener('pointerdown', e => {
@@ -525,6 +626,9 @@ treeBox.addEventListener('pointerdown', e => {
     started: false, drop: null,
     /* 触屏要长按 DRAG_HOLD_MS 才进入拖拽，否则手指一滑就把节点拖走了 */
     armed: e.pointerType !== 'touch',
+    originParentId: (findParent(row.dataset.id) || {}).id || null,
+    originIndex: (() => { const p = findParent(row.dataset.id); const n = findNode(row.dataset.id); return p && n ? p.children.indexOf(n) : -1; })(),
+    pointerId: e.pointerId,
     offX: e.clientX - row.getBoundingClientRect().left,
     offY: e.clientY - row.getBoundingClientRect().top,
   };
@@ -564,7 +668,8 @@ window.addEventListener('pointermove', e => {
     dragCtx.row.classList.add('drag-src');
     const n = findNode(dragCtx.id);
     ghost = document.createElement('div'); ghost.className = 'drag-ghost';
-    ghost.innerHTML = badgeHTML(n) + '<span>' + esc(n.title) + '</span>';
+    ghost.innerHTML = badgeHTML(n) + '<span>' + esc(n.title) + '</span>' +
+      '<span class="drag-hint"></span>';
     document.body.appendChild(ghost);
     dropLine = document.createElement('div'); dropLine.id = 'dropLine';
     document.body.appendChild(dropLine);
@@ -584,27 +689,56 @@ window.addEventListener('pointermove', e => {
 });
 
 function endDrag(e) {
+  clearTimeout(dragHoldTimer);
   if (!dragCtx) return;
   const d = dragCtx;
   clearDropFx();
+  clearArmExpand();
   stopAutoScroll();
   document.body.classList.remove('dragging');
-  d.row.classList.remove('drag-src');
+  d.row.classList.remove('drag-src', 'drag-armed');
   if (ghost) { ghost.remove(); ghost = null; }
   if (dropLine) { dropLine.remove(); dropLine = null; }
-  try { d.row.releasePointerCapture(e.pointerId); } catch {}
+  try { d.row.releasePointerCapture(d.pointerId); } catch {}
   dragCtx = null;
 }
 
 window.addEventListener('pointerup', e => {
   if (!dragCtx) return;
-  const moved = dragCtx.started && dragCtx.drop;
-  const id = dragCtx.id, drop = dragCtx.drop;
+  const d = dragCtx;
+  const started = d.started;
+  let drop = d.drop;
+
+  if (started) {
+    /* 以抬起位置重新命中；不能相信最后一次 pointermove 的旧落点。 */
+    hitTest(e.clientX, e.clientY);
+    drop = d.drop;
+    if (drop) {
+      const dest = destinationOf(drop, d.id);
+      const originRow = rowForId(d.id);
+      const backAtOrigin = originRow &&
+        inRect(e.clientX, e.clientY, originRow.getBoundingClientRect());
+      if (!dest || !dest.parent || isNoopDestination(d.id, dest) || backAtOrigin) {
+        drop = null;
+        setDragHint('松开取消', true);
+      }
+    }
+  }
+
   endDrag(e);
-  if (moved) { moveNode(id, drop.targetId, drop.pos); D.renderAll(); }
+  if (started && drop) {
+    moveNode(d.id, drop.targetId, drop.pos);
+    D.renderAll();
+  }
 });
 
 window.addEventListener('pointercancel', e => endDrag(e));
+window.addEventListener('keydown', e => {
+  if (e.key !== 'Escape' || !dragCtx) return;
+  e.preventDefault();
+  e.stopPropagation();
+  endDrag({ pointerId: dragCtx.pointerId });
+}, true);
 
 /* ============================================================
  * 树事件

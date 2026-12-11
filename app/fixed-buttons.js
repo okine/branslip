@@ -25,7 +25,7 @@ import { openTrashPage } from './trash.js';
 import { openTopicDetails } from './topic-info.js';
 import { openThemePanel } from './theme.js';
 import { exportZipFlow } from './zip.js';
-import { initImportPicker, runImportFile } from './import-runtime.js';
+import { initImportPicker, runImportFile, runQQDirectoryImport } from './import-runtime.js';
 import { parseDeepSeekExport, importDeepSeekAsTopics } from './import-deepseek.js';
 import { parseClaudeExport, importClaudeAsTopics } from './import-claude.js';
 import { parseQwenExport, importQwenAsTopics } from './import-qwen.js';
@@ -47,6 +47,17 @@ let importPick = null;
 function importFlow() {
   if (!Store.fs.ready) { toast('尚未连接文件夹'); return; }
   importPick?.click();
+}
+
+/* QQ 导出目录批量导入：先扫描目录里的 .json，再选聊天 */
+function qqDirectoryImportFlow() {
+  if (!Store.fs.ready) { toast('尚未连接文件夹'); return; }
+  runQQDirectoryImport({
+    parseFn: parseQQExport,
+    importFn: importQQAsTopics,
+    renderAll: PORTS.renderAll,
+    select: PORTS.select,
+  });
 }
 
 /* 主键 —— 只改这个数组的顺序就能调整固定按钮位置 */
@@ -98,6 +109,7 @@ function openMoreMenu(anchor) {
     { icon: I.folder,  label: '存储文件夹：' + folderName, fn: () => PORTS.onChangeFolder?.() },
     { sep: true },
     { icon: I.import,  label: '导入对话（.json）', fn: importFlow },
+    { icon: I.folder,  label: '批量导入 QQ 目录', fn: qqDirectoryImportFlow },
     { icon: I.folder,  label: '导出 ZIP', fn: () => exportZipFlow(anchor) },
     { icon: I.broom,   label: '清理缓存', fn: clearCacheFlow },
   ], menuPlacement());

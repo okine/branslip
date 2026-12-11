@@ -7,6 +7,7 @@
  *   -词              排除
  *   #标签            标签
  *   is:pinned        只看置顶
+ *   is:system        只看系统/服务消息（:::system / :::pin）
  *   has:image        只看含图片的记录
  *   topic:工作       话题标题过滤
  *   after:2026-01-01
@@ -72,7 +73,7 @@ function parseDate(v) {
 export function parseQuery(text) {
   const q = {
     terms: [], phrases: [], tags: [], exclude: [],
-    topic: '', pinned: false, hasImage: false,
+    topic: '', pinned: false, system: false, hasImage: false,
     after: null, before: null,
   };
 
@@ -108,6 +109,7 @@ export function parseQuery(text) {
       continue;
     }
     if (low === 'is:pinned') { q.pinned = true; continue; }
+    if (low === 'is:system' || low === 'is:service') { q.system = true; continue; }
     if (low === 'has:image') { q.hasImage = true; continue; }
     if (low.startsWith('topic:')) { q.topic = unquote(raw.slice(6)).toLowerCase(); continue; }
     if (low.startsWith('after:')) {
@@ -133,7 +135,7 @@ export function parseQuery(text) {
 
 function hasQuery(q) {
   return !!(q.terms.length || q.phrases.length || q.tags.length ||
-    q.pinned || q.hasImage || q.topic || q.after != null || q.before != null);
+    q.pinned || q.system || q.hasImage || q.topic || q.after != null || q.before != null);
 }
 
 function hasTextQuery(q) {
@@ -320,12 +322,17 @@ function scoreEntry(d, q) {
   return score;
 }
 
+function isSystemText(text) {
+  return /^:::(?:system|pin)\b/.test(String(text || ''));
+}
+
 function matchEntry(n, e, q) {
   /* 先用便宜的过滤把大部分记录排除，最后才建结果对象 */
   if (q.topic && !n.titleLower.includes(q.topic)) return null;
   if (q.after != null && e.createdAt < q.after) return null;
   if (q.before != null && e.createdAt > q.before) return null;
   if (q.pinned && !Mutate.isPinned(n.node, e)) return null;
+  if (q.system && !isSystemText(e.text || '')) return null;
   if (q.hasImage && !hasImage(e.text || '')) return null;
 
   let tags = EMPTY_TAGS;
@@ -433,7 +440,10 @@ export function highlightText(text, q) {
 }
 
 function snippetText(text, q) {
-  const src = String(text || '');
+  let src = String(text || '');
+  if (q.system) {
+    src = src.replace(/^:::(?:system|pin)\b[^\n]*\n?/, '').replace(/\n:::\s*$/, '');
+  }
   const lower = src.toLowerCase();
   const needles = needlesOf(q);
   let at = -1;

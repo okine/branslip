@@ -164,10 +164,30 @@ export function renameNode(n, title) {
 export function moveNode(id, targetId, pos) {
   const n = Store.node(id); if (!n) return;
   const oldP = findParent(id);
+  if (!oldP) return;
   const newP = pos === 'inside' ? findNode(targetId) : findParent(targetId);
   if (!newP || newP.id === n.id || isDesc(n, newP)) return;
+  if (targetId === id) return;
   const oldIdx = oldP.children.indexOf(n);
   if (oldIdx < 0) { console.warn('[moveNode] parent mismatch'); return; }
+
+  /* 同父同位置不写盘：先模拟一次插入，结果完全一样就直接返回。 */
+  if (newP === oldP) {
+    const oldIds = oldP.children.map(x => x.id);
+    const rest = oldIds.filter(x => x !== id);
+    let at;
+    if (pos === 'inside') {
+      at = rest.length;
+    } else {
+      const ti = oldIds.indexOf(targetId);
+      if (ti < 0) return;
+      at = ti + (pos === 'after' ? 1 : 0);
+      if (at > oldIdx) at--;
+    }
+    const next = rest.slice();
+    next.splice(at, 0, id);
+    if (next.every((v, i) => v === oldIds[i])) return;
+  }
 
   oldP.children.splice(oldIdx, 1);
   Store.rebuildIndex();

@@ -382,6 +382,7 @@ function walkSubtree(node, parentUser, ctx, extractContent, defaultTz, activeSet
       if (item.role === 'user') {
         const entry = {
           id: uid(),
+          _role: 'user',
           text: item.text || '',
           createdAt: node.at,
           edited: false, editedAt: null,
@@ -403,6 +404,7 @@ function walkSubtree(node, parentUser, ctx, extractContent, defaultTz, activeSet
 
         const entry = {
           id: uid(),
+          _role: 'assistant',
           text: body,
           createdAt: node.at,
           edited: false, editedAt: null,
@@ -893,6 +895,8 @@ async function writeTopic(parentDir, topic, source, opts) {
     pinned: node.pinned,
     folds: [],
     _hasOldFile: false,
+    silent: false,
+    _entriesLoaded: true,
   };
 }
 
@@ -977,7 +981,8 @@ export async function importAsTopics(parentDir, conversations, source, report, o
 
   /* 先把所有话题时间定下来（含分支），再写文件 */
   {
-    const used = new Set();
+    const used = opts._usedTopicTimes || new Set();
+    opts._usedTopicTimes = used;
     for (const conv of conversations) assignImportTimes(conv.root, used);
   }
 
@@ -1102,10 +1107,52 @@ function convCount(conv) {
  * 解析阶段就知道所有标题，所以这里给的是"外部列表"（这些话题还不在库里）。
  * @returns {Promise<number[]|null>} 选中的下标；取消返回 null
  */
-function pickConversations(openTopicPicker, conversations) {
+const USER_AGG_SOURCES = new Set(['deepseek', 'claude', 'qwen']);
+
+/* 从所选对话里找出“用户消息最多的主路径”，只取 root.entries，不碰 branches。 */
+export function buildUserMessageAggregate(conversations) {
+  let best = null;
+  let bestCount = 0;
+  for (const conv of conversations || []) {
+    const users = ((conv && conv.root && conv.root.entries) || [])
+      .filter(e => e && e._role === 'user');
+    if (users.length > bestCount) {
+      best = { conv, users };
+      bestCount = users.length;
+    }
+  }
+  if (!best || !bestCount) return null;
+
+  const title = (best.conv.title || '对话') + ' · 用户消息';
+  const entries = best.users.map(e => {
+    const x = {
+      id: uid(),
+      text: e.text,
+      createdAt: e.createdAt,
+      edited: !!e.edited,
+      editedAt: e.editedAt || null,
+    };
+    if (e._tzOffset != null) x._tzOffset = e._tzOffset;
+    if (e._rawStamp) x._rawStamp = e._rawStamp;
+    if (e._writeStamp) x._writeStamp = e._writeStamp;
+    if (e._copy && e._copy.length) x._copy = e._copy.map(c => Object.assign({}, c));
+    return x;
+  });
+  const root = finalizeFlatTopic(entries, { title, sourceCreatedAt: NaN });
+  return {
+    title,
+    sourceId: best.conv.sourceId != null ? String(best.conv.sourceId) + ':user' : null,
+    sourceCreatedAt: null,
+    root,
+  };
+}
+
+
+function pickConversations(openTopicPicker, conversations, source) {
   return new Promise(resolve => {
     let settled = false;
     const done = v => { if (!settled) { settled = true; resolve(v); } };
+    const canAggregate = USER_AGG_SOURCES.has(source);
 
     const items = conversations.map((c, i) => ({
       id: String(i),
@@ -1121,7 +1168,14 @@ function pickConversations(openTopicPicker, conversations) {
       okText: '导入选中',
       items,
       preselect: items.map(it => it.id),
-      onPickMulti: ids => done(ids.map(Number)),
+      optionLabel: canAggregate ? '同时抽取用户消息（另建一个聚合话题）' : '',
+      optionHint: canAggregate
+        ? '完整对话仍会正常导入；另外生成一个只含最长主路径用户消息的话题。'
+        : '',
+      onPickMulti: (ids, aggregate) => done({
+        indices: ids.map(Number),
+        aggregate: !!aggregate,
+      }),
     });
 
     /* 取消 / Esc 关掉模态时也要 resolve，否则流程会挂住 */
@@ -1289,6 +1343,113 @@ function showImportSummary(ui, stats, meta) {
   if (btn) btn.addEventListener('click', () => ui.closeModal());
 }
 
+async function runIndexedImport({ root, selected, parseFn, importFn, ui,
+  openMovePicker, enqueue, beginBusy, endBusy, setBusyLabel,
+  renderAll, select, parseInfo, file,
+  source = 'deepseek', label = '会话', loader = loadIndexSessions, batchSize = 5, aggregateUsers = false }) {
+  const confirmed = await showImportConfirmDialog(source, selected.length, ui, root);
+  if (!confirmed.ok) return;
+
+  const hint = '把 ' + selected.length + ' 个' + label + '导入到哪个话题下？';
+  openMovePicker(hint, [], async (parentId) => {
+    const parent = findNode(parentId);
+    if (!parent) { ui.toast('找不到目标话题'); return; }
+
+    const stats = {
+      topics: 0, entries: 0, images: 0, imageFailed: 0,
+      pins: 0, services: 0, failedConvs: 0, failures: [],
+    };
+    const nodes = [];
+    const usedTopicTimes = new Set();
+    let aggregateBest = null;
+    let success = false;
+    let failure = null;
+
+    beginBusy('正在分批读取' + label);
+    try {
+      const BATCH = Math.max(1, batchSize);
+      for (let i = 0; i < selected.length; i += BATCH) {
+        const batch = selected.slice(i, i + BATCH);
+        setBusyLabel('正在读取' + label + ' ' + (i + 1) + '/' + selected.length);
+        const loaded = await loader(root, batch, parseFn);
+        if (loaded.failures.length) parseInfo.indexFailures.push(...loaded.failures);
+        if (!loaded.convs.length) continue;
+        if (aggregateUsers) {
+          const candidate = buildUserMessageAggregate(loaded.convs);
+          if (candidate && (!aggregateBest ||
+              candidate.root.entries.length > aggregateBest.root.entries.length)) {
+            aggregateBest = candidate;
+          }
+        }
+
+        setBusyLabel('正在导入' + label + ' ' + (i + 1) + '/' + selected.length);
+        /* 一批一批调用 importAsTopics：它的 step 仍然是 enqueue，
+           所以其他保存/编辑任务可以在批次之间和内部穿插执行。 */
+        const created = await importFn(dirOf(parent), loaded.convs, null, {
+          photoDir: root,
+          step: fn => enqueue(fn),
+          stats,
+          _usedTopicTimes: usedTopicTimes,
+        });
+        for (const n of created) { parent.children.push(n); nodes.push(n); }
+        Store.rebuildIndex();
+        resetMeta();
+        await new Promise(r => setTimeout(r, 0));
+      }
+
+      if (aggregateUsers) {
+        if (aggregateBest) {
+          try {
+            const extra = await importFn(dirOf(parent), [aggregateBest], null, {
+              photoDir: root,
+              step: fn => enqueue(fn),
+              stats,
+              _usedTopicTimes: usedTopicTimes,
+            });
+            for (const n of extra) { parent.children.push(n); nodes.push(n); }
+          } catch (e) {
+            console.error('[import-index] 用户消息聚合失败', e);
+            stats.failures.push('用户消息聚合失败：' + ((e && e.message) || e));
+          }
+        } else {
+          stats.failures.push('所选会话没有用户消息，未生成聚合话题');
+        }
+      }
+      const orderRes = await enqueue(() => writeOrder(parent));
+      if (!orderRes.ok) throw (orderRes.err || new Error('写入顺序文件失败'));
+      if (!nodes.length) {
+        const detail = (parseInfo.indexFailures || []).slice(0, 3).join('；');
+        throw new Error('选中的会话没有可导入内容' + (detail ? '：' + detail : ''));
+      }
+      success = true;
+    } catch (e) {
+      failure = e;
+      console.error('[import-index]', e);
+    } finally {
+      endBusy();
+    }
+
+    if (!success) {
+      ui.toast('批量导入失败：' + ((failure && failure.message) || failure || '没有可导入内容'));
+      if (failure) {
+        await writeImportFailureReport(parent, failure, {
+          source,
+          fileName: file && file.name,
+          count: selected.length,
+        }, { toast: ui.toast, enqueue });
+      }
+      return;
+    }
+
+    for (const f of parseInfo.indexFailures) {
+      if (stats.failures.length < 40) stats.failures.push(f);
+    }
+    renderAll();
+    if (nodes[0]) select(nodes[0].id);
+    showImportSummary(ui, stats, { source, photoDir: root });
+  });
+}
+
 function detectDeepSeekIndex(text) {
   try {
     const v = JSON.parse(text);
@@ -1298,7 +1459,11 @@ function detectDeepSeekIndex(text) {
   } catch (e) { return null; }
 }
 
-async function pickImportRoot(ui) {
+async function pickImportRoot(ui, opts) {
+  opts = opts || {};
+  const title = opts.title || '选择导出目录';
+  const hint = opts.hint || '请选择导出根目录。';
+  const nativeTitle = opts.nativeTitle || title;
   return new Promise(resolve => {
     let settled = false;
     let root = null;
@@ -1309,11 +1474,12 @@ async function pickImportRoot(ui) {
     };
 
     const md = ui.openModal(
-      '<h3>选择导出目录</h3>' +
-      '<p class="sub">请选择 DeepSeek 导出根目录，也就是包含 <code>chat_sessions</code> 的那一层。</p>' +
+      '<h3>' + esc(title) + '</h3>' +
+      '<p class="sub">' + esc(hint) + '</p>' +
       '<div class="modal-btns">' +
         '<button class="m-btn ghost" data-close>取消</button>' +
-        '<button class="m-btn" data-pick-root style="background:var(--accent);color:#F5F1E4">选择目录</button>' +
+        '<button class="m-btn" data-pick-root style="background:var(--accent);color:#F5F1E4">' +
+          esc(opts.buttonText || '选择目录') + '</button>' +
       '</div>',
       () => finish(root)
     );
@@ -1325,7 +1491,7 @@ async function pickImportRoot(ui) {
         let dir = null;
         if (PLATFORM.isTauri) {
           dir = await invoke('plugin:dialog|open', {
-            options: { directory: true, multiple: false, title: '选择 DeepSeek 导出目录' },
+            options: { directory: true, multiple: false, title: nativeTitle },
           });
         } else if (typeof window !== 'undefined' && typeof window.showDirectoryPicker === 'function') {
           /* 必须直接在按钮点击事件里调用；经过 await 之后浏览器会丢失用户手势。 */
@@ -1346,25 +1512,32 @@ async function pickImportRoot(ui) {
   });
 }
 
-function pickIndexEntries(openTopicPicker, entries) {
+
+function pickIndexEntries(openTopicPicker, entries, opts) {
+  opts = opts || {};
   return new Promise(resolve => {
     let settled = false;
     const done = v => { if (!settled) { settled = true; resolve(v); } };
     const items = entries.map((x, i) => ({
       id: String(i),
       title: x.title || '未命名',
-      subtitle: (x.message_count || 0) + ' 条' +
-        (x.updated_at ? ' · ' + String(x.updated_at).slice(0, 10) : ''),
+      subtitle: x.subtitle || ((x.message_count || 0) + ' 条' +
+        (x.updated_at ? ' · ' + String(x.updated_at).slice(0, 10) : '')),
     }));
     const md = openTopicPicker({
       mode: 'multi',
       search: true,
-      title: '选择要导入的 DeepSeek 会话',
-      hint: '索引中有 ' + entries.length + ' 个会话，只导入勾选的。',
-      okText: '导入选中',
+      title: opts.title || '选择要导入的 DeepSeek 会话',
+      hint: opts.hint || ('索引中有 ' + entries.length + ' 个会话，只导入勾选的。'),
+      okText: opts.okText || '导入选中',
       items,
       preselect: [],
-      onPickMulti: ids => done(ids.map(Number)),
+      optionLabel: opts.optionLabel || '',
+      optionHint: opts.optionHint || '',
+      onPickMulti: (ids, aggregate) => done({
+        indices: ids.map(Number),
+        aggregate: !!aggregate,
+      }),
     });
     const root = typeof document !== 'undefined' ? document.getElementById('modalRoot') : null;
     if (root && md && typeof MutationObserver === 'function') {
@@ -1375,6 +1548,7 @@ function pickIndexEntries(openTopicPicker, entries) {
     }
   });
 }
+
 
 async function loadIndexSessions(root, entries, parseFn) {
   const convs = [];
@@ -1403,6 +1577,141 @@ async function loadIndexSessions(root, entries, parseFn) {
   }
   return { convs, failures };
 }
+async function filterAvailableIndexSessions(root, entries, ui) {
+  let list = null;
+  try {
+    const dir = await Storage.getDir(root, 'chat_sessions');
+    list = await Storage.listEntries(dir);
+  } catch (e) {}
+  if (!list) {
+    try { list = await Storage.listEntries(root); } catch (e) {}
+  }
+  if (!list) return entries;
+
+  const files = new Set(list
+    .filter(it => it && it.kind !== 'directory' && /\.json$/i.test(it.name || ''))
+    .map(it => it.name));
+  const present = entries.filter(e => files.has(String(e.id) + '.json'));
+  if (present.length && present.length < entries.length) {
+    ui.toast('已跳过 ' + (entries.length - present.length) +
+      ' 个索引中找不到文件的会话');
+  }
+  return present.length ? present : entries;
+}
+
+
+function qqIndexOfFile(name) {
+  const base = String(name || '').replace(/\.json$/i, '');
+  const m = /^(friend|group)_(.*)_(\d+)_(\d{8})_(\d{6,})$/i.exec(base);
+  const kind = m ? m[1].toLowerCase() : '';
+  const title = m && m[2] ? m[2] : base;
+  const ymd = m ? m[4] : '';
+  const date = ymd ? ymd.slice(0, 4) + '-' + ymd.slice(4, 6) + '-' + ymd.slice(6, 8) : '';
+  const typeLabel = kind === 'group' ? '群聊' : kind === 'friend' ? '私聊' : '';
+  return {
+    id: name,
+    fileName: name,
+    title,
+    message_count: 0,
+    updated_at: date,
+    subtitle: [typeLabel, date].filter(Boolean).join(' · '),
+  };
+}
+
+async function buildQQDirectoryIndex(root, setBusyLabel) {
+  const list = await Storage.listEntries(root);
+  const files = (list || []).filter(it => it && it.kind !== 'directory' && /\.json$/i.test(it.name || ''));
+  if (setBusyLabel) setBusyLabel('正在读取 QQ 文件列表');
+  const out = files.map(it => qqIndexOfFile(it.name));
+  out.sort((a, b) => String(b.updated_at || '').localeCompare(String(a.updated_at || '')));
+  return { entries: out, failures: [] };
+}
+
+
+async function loadQQBatch(root, entries, parseFn) {
+  const convs = [];
+  const failures = [];
+  for (let i = 0; i < entries.length; i++) {
+    if (i > 0 && i % 5 === 0) await new Promise(r => setTimeout(r, 0));
+    const entry = entries[i];
+    let text;
+    try { text = await Storage.readText(root, entry.fileName || entry.id); }
+    catch (e) {
+      failures.push('读取失败：' + (entry.title || entry.fileName || entry.id));
+      continue;
+    }
+    try {
+      const parsed = parseFn(text);
+      if (parsed && parsed.length) convs.push(...parsed);
+      else failures.push('没有可导入内容：' + (entry.title || entry.fileName || entry.id));
+    } catch (e) {
+      failures.push('解析失败：' + (entry.title || entry.fileName || entry.id) +
+        '（' + ((e && e.message) || e) + '）');
+    }
+  }
+  return { convs, failures };
+}
+
+export async function runQQDirectoryImport(deps) {
+  deps = deps || {};
+  const parseFn = deps.parseFn;
+  const importFn = deps.importFn;
+  if (!parseFn || !importFn) return;
+  const renderAll = deps.renderAll || (() => {});
+  const select = deps.select || (() => {});
+  const ui = await import('./ui.js');
+  const { openTopicPicker } = await import('./ui-topicPicker.js');
+  const { enqueue, beginBusy, endBusy, setBusyLabel } = await import('./writer.js');
+
+  const root = await pickImportRoot(ui, {
+    title: '选择 QQ 导出目录',
+    hint: '请选择包含大量 QQChatExporter JSON 的目录。目录里的 .json 会被扫描成可选择的聊天列表。',
+    nativeTitle: '选择 QQ 导出目录',
+    buttonText: '选择目录',
+  });
+  if (!root) { ui.toast('已取消选择 QQ 导出目录'); return; }
+
+  beginBusy('正在扫描 QQ 导出目录');
+  let index;
+  try {
+    index = await buildQQDirectoryIndex(root, setBusyLabel);
+  } catch (e) {
+    console.error('[import-qq-dir]', e);
+    ui.toast('扫描 QQ 目录失败：' + ((e && e.message) || e));
+    return;
+  } finally {
+    endBusy();
+  }
+  if (!index.entries.length) {
+    ui.toast('目录里没有可导入的 QQ JSON');
+    return;
+  }
+
+  const picked = await pickIndexEntries(openTopicPicker, index.entries, {
+    title: '选择要导入的 QQ 聊天',
+    hint: '目录中有 ' + index.entries.length + ' 个聊天文件，只导入勾选的。',
+    okText: '导入选中',
+  });
+  if (picked === null) { ui.toast('已取消导入'); return; }
+  if (!picked.indices.length) { ui.toast('没有选中任何聊天'); return; }
+  const selected = picked.indices.map(i => index.entries[i]).filter(Boolean);
+
+  const parseInfo = {
+    skippedEmptyConversations: 0,
+    skippedEmptyMessages: 0,
+    missingParents: 0,
+    missingFileNames: 0,
+    indexFailures: index.failures.slice(),
+  };
+  await runIndexedImport({
+    root, selected, parseFn, importFn, ui,
+    openMovePicker: (await import('./ui-topicPicker.js')).openMovePicker,
+    enqueue, beginBusy, endBusy, setBusyLabel,
+    renderAll, select, parseInfo, file: null,
+    source: 'qq', label: '聊天', loader: loadQQBatch, batchSize: 1,
+  });
+}
+
 
 export async function runImportFile(file, deps) {
   deps = deps || {};
@@ -1415,7 +1724,7 @@ export async function runImportFile(file, deps) {
 
   /* ★ 读文件 + 解析可能很慢（大导出几十 MB）。先点亮小灯并让出一帧，
      否则用户看到的是"点了导入但完全没反应"。 */
-  let conversations = null, source = '', importFn = null;
+  let conversations = null, source = '', importFn = null, aggregateUsers = false;
   let indexedEntries = null, fixedRoot = null, indexedMode = false;
   const parseInfo = {
     skippedEmptyConversations: 0,
@@ -1484,34 +1793,36 @@ export async function runImportFile(file, deps) {
 
   if (indexedEntries) {
     try {
-    const root = await pickImportRoot(ui);
-    if (!root) { ui.toast('已取消选择导出目录'); return; }
-    const { openTopicPicker } = await import('./ui-topicPicker.js');
-    const picked = await pickIndexEntries(openTopicPicker, indexedEntries);
-    if (picked === null) { ui.toast('已取消导入'); return; }
-    if (!picked.length) { ui.toast('没有选中任何会话'); return; }
-    const selected = picked.map(i => indexedEntries[i]).filter(Boolean);
-    const ds = attempts.find(a => a[0] === 'deepseek');
-    if (!ds) { ui.toast('缺少 DeepSeek 解析器'); return; }
-    beginBusy('正在读取选中的会话');
-    try {
-      const loaded = await loadIndexSessions(root, selected, ds[1]);
-      conversations = loaded.convs;
-      source = 'deepseek';
-      importFn = ds[2];
-      fixedRoot = root;
-      indexedMode = true;
-      parseInfo.indexFailures = loaded.failures;
-    } finally {
-      endBusy();
-    }
+      const root = await pickImportRoot(ui);
+      if (!root) { ui.toast('已取消选择导出目录'); return; }
+      indexedEntries = await filterAvailableIndexSessions(root, indexedEntries, ui);
+      if (!indexedEntries.length) { ui.toast('索引里的会话文件都不存在'); return; }
+      const { openTopicPicker } = await import('./ui-topicPicker.js');
+      const picked = await pickIndexEntries(openTopicPicker, indexedEntries, {
+        title: '选择要导入的 DeepSeek 会话',
+        hint: '索引中有 ' + indexedEntries.length + ' 个会话，只导入勾选的。',
+        optionLabel: '同时抽取用户消息（另建一个聚合话题）',
+        optionHint: '完整会话仍会正常导入；另外生成一个只含最长主路径用户消息的话题。',
+      });
+      if (picked === null) { ui.toast('已取消导入'); return; }
+      if (!picked.indices.length) { ui.toast('没有选中任何会话'); return; }
+      const selected = picked.indices.map(i => indexedEntries[i]).filter(Boolean);
+      const aggregateUsers = picked.aggregate;
+      const ds = attempts.find(a => a[0] === 'deepseek');
+      if (!ds) { ui.toast('缺少 DeepSeek 解析器'); return; }
+      await runIndexedImport({
+        root, selected, parseFn: ds[1], importFn: ds[2], ui,
+        aggregateUsers,
+        openMovePicker, enqueue, beginBusy, endBusy, setBusyLabel,
+        renderAll, select, parseInfo, file,
+      });
+      return;
     } catch (e) {
       console.error('[import-index]', e);
-      ui.toast('索引导入失败：' + ((e && e.message) || e));
+      ui.toast('批量导入失败：' + ((e && e.message) || e || '没有可导入内容'));
       return;
     }
   }
-
   if (!conversations || !conversations.length) {
     ui.toast(indexedEntries ? '选中的会话没有可导入内容' : '无法识别的文件格式');
     return;
@@ -1519,12 +1830,13 @@ export async function runImportFile(file, deps) {
 
   /* ★ 一个文件里通常有多个对话：先让用户按标题挑要导入哪些。
      这些话题还没进库，所以用"外部列表"模式 + 搜索，不走话题树。 */
-  if (conversations.length > 1 && !indexedMode) {
+  if (!indexedMode && (conversations.length > 1 || USER_AGG_SOURCES.has(source))) {
     const { openTopicPicker } = await import('./ui-topicPicker.js');
-    const picked = await pickConversations(openTopicPicker, conversations);
+    const picked = await pickConversations(openTopicPicker, conversations, source);
     if (picked === null) { ui.toast('已取消导入'); return; }
-    if (!picked.length) { ui.toast('没有选中任何话题'); return; }
-    conversations = picked.map(i => conversations[i]);
+    if (!picked.indices.length) { ui.toast('没有选中任何话题'); return; }
+    conversations = picked.indices.map(i => conversations[i]);
+    aggregateUsers = picked.aggregate;
   }
 
   const { ok, photoDir } = await showImportConfirmDialog(source, conversations.length, ui, fixedRoot);
@@ -1540,6 +1852,7 @@ export async function runImportFile(file, deps) {
     try {
       const nodes = [];
       const step = fn => enqueue(fn);
+      const usedTopicTimes = new Set();
       const stats = {
         topics: 0, entries: 0, images: 0, imageFailed: 0,
         pins: 0, services: 0, failedConvs: 0, failures: [],
@@ -1566,8 +1879,26 @@ export async function runImportFile(file, deps) {
          中间可以插入用户的保存、编辑等任务。 */
       beginBusy('正在导入聊天记录');
       try {
-        const created = await importFn(dirOf(parent), conversations, null, { photoDir, step, stats });
+        const created = await importFn(dirOf(parent), conversations, null, {
+          photoDir, step, stats, _usedTopicTimes: usedTopicTimes,
+        });
         for (const n of created) { parent.children.push(n); nodes.push(n); }
+        if (aggregateUsers) {
+          const agg = buildUserMessageAggregate(conversations);
+          if (agg) {
+            try {
+              const extra = await importFn(dirOf(parent), [agg], null, {
+                photoDir, step, stats, _usedTopicTimes: usedTopicTimes,
+              });
+              for (const n of extra) { parent.children.push(n); nodes.push(n); }
+            } catch (e) {
+              console.error('[import] 用户消息聚合失败', e);
+              stats.failures.push('用户消息聚合失败：' + ((e && e.message) || e));
+            }
+          } else {
+            stats.failures.push('所选主话题没有用户消息，未生成聚合话题');
+          }
+        }
         const orderRes = await enqueue(() => writeOrder(parent));
         if (!orderRes.ok) throw (orderRes.err || new Error('写入顺序文件失败'));
         Store.rebuildIndex();

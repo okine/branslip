@@ -313,11 +313,23 @@ export function parseDeepSeekIndex(jsonText) {
 
 /* ---------- 顶层 API ---------- */
 
+function isDeepSeekConv(conv) {
+  if (!conv || typeof conv !== 'object') return false;
+  if (conv.mapping) return true;
+  if (!Array.isArray(conv.messages) || !conv.messages.length) return false;
+  if (conv.current_message_id != null) return true;
+  /* 新版 DeepSeek 的 messages[] 必须带 fragments 或明确角色。
+     否则 Telegram / QQ 的 messages[] 也会被这里吞掉。 */
+  return conv.messages.some(m => m &&
+    (Array.isArray(m.fragments) || m.role === 'USER' || m.role === 'ASSISTANT'));
+}
+
 export function parseDeepSeekExport(jsonText) {
   const raw = splitMultiJSON(jsonText);
   const convs = [];
 
   for (const conv of raw) {
+    if (!isDeepSeekConv(conv)) continue;
     if (!conv || typeof conv !== 'object') continue;
     const hasMapping = !!conv.mapping;
     const hasMessages = Array.isArray(conv.messages);

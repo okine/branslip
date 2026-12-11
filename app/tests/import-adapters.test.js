@@ -514,3 +514,26 @@ test('parseDeepSeekExport：current_message_id 选择主分支', () => {
   assert.equal(root.branches.length, 0);
   assert.equal(root.entries.filter(e => e._altOf).length, 1);
 });
+
+
+test('QQChatExporter 不会被 DeepSeek 适配器吞掉', () => {
+  const qq = JSON.stringify({
+    chatInfo: { name: 'QQ好友', type: 'private' },
+    messages: [{
+      id: 'm1', timestamp: 1700000000000,
+      sender: { uid: 'u1', name: 'QQ好友' },
+      type: 'text', content: { text: '你好' },
+    }],
+  });
+  assert.throws(() => parseDeepSeekExport(qq));
+});
+
+test('DeepSeek 新版 messages[] 不会被 QQ 适配器接受', () => {
+  const ds = JSON.stringify({
+    id: 'd1', title: 'D',
+    messages: [{
+      id: 1, role: 'USER', fragments: [{ type: 'REQUEST', content: '问' }],
+    }],
+  });
+  assert.throws(() => parseQQExport(ds));
+});

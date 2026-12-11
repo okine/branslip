@@ -452,13 +452,24 @@ export function wireImage(h) { Object.assign(D, h); }
 export function openTopicLightbox(node, curEntry, curPath, afterLocate, opts) {
   if (!node || !node._dir) return;
 
-  /* 1. 按记录顺序、文本顺序收集 { path, entry } */
+  /* 1. 图片灯箱只翻普通图片，不把贴纸混进图片序列。
+     贴纸本身仍可单击预览，但只显示这一张，不参与前后翻页。 */
   const all = [];
+  const stickers = [];
   for (const e of node.entries) {
     for (const r of imageRefs(e.text)) {
       if (!r.path) continue;
-      all.push({ path: r.path, entry: e });
+      const item = { path: r.path, entry: e };
+      if (String(r.alt || '').startsWith('sticker:')) stickers.push(item);
+      else all.push(item);
     }
+  }
+
+  const clickedSticker = stickers.find(x => x.entry === curEntry && x.path === curPath)
+    || stickers.find(x => x.path === curPath);
+  if (clickedSticker) {
+    all.length = 0;
+    all.push(clickedSticker);
   }
   if (!all.length) return;
   if (opts && opts.newestFirst) {

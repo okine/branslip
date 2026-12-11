@@ -149,7 +149,15 @@ document.addEventListener('pointerout', e => {
 document.addEventListener('pointerdown', e => {
   if (e.pointerType !== 'touch') return;
   const ref = e.target.closest('.md-ref');
-  if (!ref) { touchLong = false; hideRefPreview(); return; }
+  if (!ref) {
+    clearTimeout(touchTimer);
+    touchTimer = null;
+    touchRef = null;
+    touchStart = null;
+    touchLong = false;
+    hideRefPreview();
+    return;
+  }
   clearTimeout(touchTimer);
   touchRef = ref;
   touchStart = { x: e.clientX, y: e.clientY };
@@ -206,7 +214,13 @@ document.addEventListener('contextmenu', e => {
 /* ★ 以下三条是"卡片不消失"的兜底 —— pointerout 在这些场景下不触发 */
 
 /* 滚动：元素从鼠标下方移走。capture 收所有滚动（scroll 不冒泡） */
-document.addEventListener('scroll', hideRefPreview, { capture: true, passive: true });
+document.addEventListener('scroll', () => {
+  clearTimeout(touchTimer);
+  touchTimer = null;
+  touchRef = null;
+  touchStart = null;
+  hideRefPreview();
+}, { capture: true, passive: true });
 
 /* 鼠标离开浏览器窗口 */
 document.addEventListener('mouseleave', hideRefPreview);
