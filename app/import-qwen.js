@@ -90,11 +90,16 @@ function extractQwenContent(msg) {
 
 /* ---------- history.messages → IR ---------- */
 
+function toMs(raw) {
+  if (!Number.isFinite(raw) || raw <= 0) return 0;
+  return raw < 1e12 ? raw * 1000 : raw;
+}
+
 function messagesToIR(messagesMap) {
   const out = [];
   for (const [id, m] of Object.entries(messagesMap)) {
     if (!m || !m.id) continue;
-    const at = Number.isFinite(m.timestamp) ? m.timestamp * 1000 : 0;
+    const at = toMs(m.timestamp);
     out.push(makeMessage(id, at, {
       parentId: m.parentId || null,
       childrenIds: Array.isArray(m.childrenIds) ? m.childrenIds : null,
@@ -121,8 +126,7 @@ export function parseQwenExport(jsonText) {
     const tree = buildMessageTree(messagesToIR(map));
 
     const title = String(conv.title || '').trim() || 'Qwen 对话';
-    const sourceCreatedAt = Number.isFinite(conv.created_at)
-      ? conv.created_at * 1000 : NaN;
+    const sourceCreatedAt = toMs(conv.created_at) || NaN;
 
     const root = extractFromTree(tree, {
       title, sourceCreatedAt, extractContent: extractQwenContent,

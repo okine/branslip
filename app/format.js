@@ -50,7 +50,7 @@ function escapeEntryBody(t) {
  * 无后缀 → null；'Z' → 0。 */
 function tzOffsetFromStamp(s) {
   if (!s) return null;
-  const m = String(s).match(/(Zz|[+-]\d{2}:?\d{2})\s*$/);
+  const m = String(s).match(/([Zz]|[+-]\d{2}:?\d{2})\s*$/);
   if (!m) return null;
   if (m[1].toUpperCase() === 'Z') return 0;
   const sign = m[1][0] === '+' ? 1 : -1;

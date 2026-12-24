@@ -22,12 +22,13 @@ import { $, esc,countLabel } from './utils.js';
 import { I } from './icons.js';
 import { Store } from './store.js';
 import { Mutate } from './mutate.js';
-import { fmtStamp, entryBlockId } from './format.js';
-import { imageRefs, buildRef, splitByImage, invalidateMDCache, listRelevanceTitles, stripQuoteHeader } from './md.js';
+import { fmtStamp, entryBlockId, monthKeyOfEntry } from './format.js';
+import { imageRefs, buildRef, splitByImage, invalidateMDCache, invalidateMirrorCache, listRelevanceTitles, stripQuoteHeader, parseSenderPrefix } from './md.js';
 import {
   persistMonthOf, pushTrash, writePins, writeFolds,
   copyAttachment, TRASH_MAX,
 } from './io.js';
+import { loadSilentTopic, loadSpecificMonth, ensureTopicMetaLoaded } from './loader.js';
 import { enqueue } from './writer.js';
 import { pathTitles } from './tree-utils.js';
 import { scrollIntoViewIn, flashEl } from './scroll-utils.js';
@@ -35,7 +36,7 @@ import { openTopicLightbox, hydrateImages, unobserveImages } from './image.js';
 import { jumpToRow } from './entries-jump.js';
 import { toast, confirmDialog,pushEsc, promptInput, openFullPage } from './ui.js';
 import { openMovePicker } from './ui-topicPicker.js';
-import { ensureGlobalMeta, getMetaCounts } from './meta-row.js';
+import { ensureGlobalMeta, getMetaCounts, resetMeta } from './meta-row.js';
 import { renderEntryBody, setAltVersion } from './entries-render.js';
 import { diffGlobalMetaFor, removeGlobalMetaFor, addGlobalMetaFor,refreshAllRowMeta,
   scanEntryRefs } from './meta-row.js';
@@ -152,6 +153,61 @@ export function doFold() {
  *
  * 调用方只负责 UI 层（替换行、重绘 pins）。别再手写这三步。
  */
+/* 编辑/删除后按所有可能被缓存的渲染变体失效 mdCache（含去引用头、去发送者前缀） */
+function invalidateEntryMDCache(text) {
+  const variants = new Set();
+  const addParts = s => {
+    if (!s) return;
+    for (const p of splitByImage(s)) {
+      if (p.t && p.t.trim()) variants.add(p.t);
+    }
+  };
+  const raw = String(text || '');
+  addParts(raw);
+  const stripped = stripQuoteHeader(raw);
+  if (stripped !== raw) addParts(stripped);
+  const spRaw = parseSenderPrefix(raw);
+  if (spRaw && spRaw.body) addParts(spRaw.body);
+  const spStripped = parseSenderPrefix(stripped);
+  if (spStripped && spStripped.body) addParts(spStripped.body);
+  for (const s of variants) invalidateMDCache(s);
+}
+
+/* 对同一批条目按月份去重，避免多选移动时反复重写同一个月文件 */
+function uniqueMonthReps(entries) {
+  const seen = new Map();
+  for (const e of entries) {
+    const mk = monthKeyOfEntry(e);
+    if (!seen.has(mk)) seen.set(mk, e);
+  }
+  return [...seen.values()];
+}
+
+/* 静默话题未加载时先提示用户加载，再继续后续写操作 */
+async function ensureSilentLoadedForOp(node, actionLabel) {
+  if (!node || !node.silent || node._entriesLoaded) return true;
+  const ok = await confirmDialog(
+    '先加载静默话题？',
+    '目标话题「' + node.title + '」当前为静默未加载状态，需要先加载记录再' + actionLabel + '。',
+    { okText: '加载并继续', cancelText: '取消' }
+  );
+  if (!ok) return false;
+  await loadSilentTopic(node);
+  resetMeta();
+  return true;
+}
+
+/* 守卫 1：向懒加载目标话题写入/移动指定条目前，先按需加载对应月份文件，防止覆盖旧记录 */
+async function ensureTargetMonthsLoaded(target, entries) {
+  if (!target || !target._dir) return;
+  await ensureTopicMetaLoaded(target);
+  if (target._allLoaded !== false) return;
+  const mks = [...new Set(entries.map(e => monthKeyOfEntry(e)).filter(Boolean))];
+  for (const mk of mks) {
+    await loadSpecificMonth(target, mk, true);
+  }
+}
+
 export function changeEntryText(node, entryId, applyFn) {
   const hit = Store.entry(entryId);
   if (!hit || hit.node !== node) return null;
@@ -160,12 +216,11 @@ export function changeEntryText(node, entryId, applyFn) {
   const result = applyFn();                  // 通常是 Mutate.editEntry(...)
   if (!result || !result.changed) return result;
 
-  for (const p of splitByImage(oldText)) {
-    if (p.t && p.t.trim()) invalidateMDCache(p.t);
-  }
+  invalidateEntryMDCache(oldText);
+  invalidateMirrorCache(Mutate.entryBlockId(result.entry));
   diffGlobalMetaFor(result.entry, oldText, result.entry.text);
   Store.touchData();
-  enqueue(() => persistMonthOf(node, result.entry.createdAt));
+  enqueue(() => persistMonthOf(node, result.entry));
 
   return result;
 }
@@ -179,9 +234,8 @@ export function removeEntryWithCleanup(node, entryId) {
   if (!hit || hit.node !== node) return null;
 
   const e = hit.e;
-  for (const p of splitByImage(e.text)) {
-    if (p.t && p.t.trim()) invalidateMDCache(p.t);
-  }
+  invalidateEntryMDCache(e.text);
+  invalidateMirrorCache(Mutate.entryBlockId(e));
   removeGlobalMetaFor(e);
 
   return Store.removeEntry(node, entryId);   // { entry, index, wasPinned } | null
@@ -366,7 +420,7 @@ export function executeDelete(eid, n, ent) {
       if (r && r.dropped > 0) {
         toast('回收站已满（上限 ' + TRASH_MAX + ' 条），最早 ' + r.dropped + ' 条已被清理');
       }
-      await persistMonthOf(n, ent.createdAt);
+      await persistMonthOf(n, ent);
       await writePins(n);
       toast('已删除，可在回收站恢复');
     } catch (err) {
@@ -442,12 +496,15 @@ export function moveEntryTo(ent, fromNode) {
       { okText: '确认', cancelText: '取消' });
     if (!ok) return;
 
+    if (!(await ensureSilentLoadedForOp(t, '移动记录'))) return;
+    await ensureTargetMonthsLoaded(t, [ent]);
+
     const oldIdx = fromNode.entries.indexOf(ent);
     if (oldIdx < 0) { toast('记录已不存在'); return; }
 
     const wasPinned = Mutate.isPinned(fromNode, ent);
     const pinIdx = wasPinned ? fromNode.pinned.indexOf(ent.createdAt) : -1;
-    const foldsBefore = fromNode.folds.map(f => ({ ...f }));
+    const foldsBefore = Array.isArray(fromNode.folds) ? fromNode.folds.map(f => ({ ...f })) : [];
 
     /* 1. 内存：条目搬家 */
     fromNode.entries.splice(oldIdx, 1);
@@ -481,8 +538,8 @@ export function moveEntryTo(ent, fromNode) {
           throw new Error('附件复制失败 ' + failed.length + '/' + paths.length +
             '：' + failed[0]);
         }
-        await persistMonthOf(fromNode, ent.createdAt);
-        await persistMonthOf(t, ent.createdAt);
+        await persistMonthOf(fromNode, ent);
+        await persistMonthOf(t, ent);
         if (foldsChanged) await writeFolds(fromNode);
         if (wasPinned) {
           await writePins(fromNode);
@@ -507,8 +564,8 @@ export function moveEntryTo(ent, fromNode) {
           }
         }
         /* 失败可能发生在月份文件已经写了一半之后，尽力把两边磁盘状态写回。 */
-        try { await persistMonthOf(fromNode, ent.createdAt); } catch (e2) {}
-        try { await persistMonthOf(t, ent.createdAt); } catch (e2) {}
+        try { await persistMonthOf(fromNode, ent); } catch (e2) {}
+        try { await persistMonthOf(t, ent); } catch (e2) {}
         if (wasPinned) {
           try { await writePins(fromNode); } catch (e2) {}
           try { await writePins(t); } catch (e2) {}
@@ -551,15 +608,22 @@ export function moveSelectedTo() {
         { okText: '确认', cancelText: '取消' });
       if (!ok) return;
 
-      const pinInfo = ents.map(e => ({
+      if (!(await ensureSilentLoadedForOp(target, '移动记录'))) return;
+
+      /* 异步确认期间可能有条目被删，重新过滤仍在源话题中的条目 */
+      const liveEnts = ents.filter(e => fromNode.entries.includes(e));
+      if (!liveEnts.length) { toast('选中的记录已不存在'); return; }
+      await ensureTargetMonthsLoaded(target, liveEnts);
+
+      const pinInfo = liveEnts.map(e => ({
         e,
         was: Mutate.isPinned(fromNode, e),
         pinIdx: fromNode.pinned.indexOf(e.createdAt),
       }));
-      const foldsBefore = fromNode.folds.map(f => ({ ...f }));
+      const foldsBefore = Array.isArray(fromNode.folds) ? fromNode.folds.map(f => ({ ...f })) : [];
 
       /* 1. 内存搬家 */
-      for (const e of ents) {
+      for (const e of liveEnts) {
         const i = fromNode.entries.indexOf(e);
         if (i >= 0) fromNode.entries.splice(i, 1);
         let k = target.entries.length;
@@ -575,19 +639,20 @@ export function moveSelectedTo() {
       const foldsChanged = pruneFoldsAfterMove(fromNode);
 
       const paths = [];
-      for (const e of ents) {
+      for (const e of liveEnts) {
         for (const r of imageRefs(e.text)) {
           if (r.path && r.path.startsWith('attachments/')) paths.push(r.path);
         }
       }
+      const monthReps = uniqueMonthReps(liveEnts);
 
       enqueue(async () => {
         try {
           for (const p of paths) {
             await copyAttachment(fromNode._dir, target._dir, p);
           }
-          for (const e of ents) await persistMonthOf(fromNode, e.createdAt);
-          for (const e of ents) await persistMonthOf(target, e.createdAt);
+          for (const e of monthReps) await persistMonthOf(fromNode, e);
+          for (const e of monthReps) await persistMonthOf(target, e);
           if (foldsChanged) await writeFolds(fromNode);
           if (pinInfo.some(x => x.was)) {
             await writePins(fromNode);
@@ -595,7 +660,7 @@ export function moveSelectedTo() {
           }
         } catch (err) {
           /* 回滚：从目标移除，按时间放回源话题，恢复置顶。 */
-          for (const e of ents) {
+          for (const e of liveEnts) {
             const i = target.entries.indexOf(e);
             if (i >= 0) target.entries.splice(i, 1);
             if (fromNode.entries.indexOf(e) < 0) fromNode.entries.push(e);
@@ -612,9 +677,9 @@ export function moveSelectedTo() {
               fromNode.pinned.splice(pi, 0, x.e.createdAt);
             }
           }
-          for (const e of ents) {
-            try { await persistMonthOf(fromNode, e.createdAt); } catch (e2) {}
-            try { await persistMonthOf(target, e.createdAt); } catch (e2) {}
+          for (const e of monthReps) {
+            try { await persistMonthOf(fromNode, e); } catch (e2) {}
+            try { await persistMonthOf(target, e); } catch (e2) {}
           }
           if (pinInfo.some(x => x.was)) {
             try { await writePins(fromNode); } catch (e2) {}
@@ -628,7 +693,7 @@ export function moveSelectedTo() {
 
       clearMultiSelect();
       D.renderAll();
-      toast('已移动 ' + ents.length + ' 条到「' + target.title + '」');
+      toast('已移动 ' + liveEnts.length + ' 条到「' + target.title + '」');
     });
 }
 
@@ -812,6 +877,7 @@ export function handleEntriesClick(e) {
       && !e.target.closest('[data-eact]')
       && !e.target.closest('.md-ref')
       && !e.target.closest('.md-tag')
+      && !e.target.closest('.sticker-stub')
       && !e.target.closest('img.eimg');
     if (!isMultiClick) clearMultiSelect();
   }
@@ -853,6 +919,7 @@ export function handleEntriesClick(e) {
   if (row0 && (e.ctrlKey || e.metaKey || e.shiftKey)
       && !e.target.closest('[data-eact]')
       && !e.target.closest('.md-ref') && !e.target.closest('.md-tag')
+      && !e.target.closest('.sticker-stub')
       && !e.target.closest('img.eimg')) {
     e.preventDefault(); e.stopPropagation();
     handleMultiClick(row0.dataset.eid, e.shiftKey);
@@ -951,7 +1018,7 @@ export function openThreadPage(entryId) {
 
   const threadItem = (e, n) => {
     const { html } = renderEntryBody({ text: stripQuoteHeader(e.text) });
-    return '<div class="thread-item">' +
+    return '<div class="thread-item" data-node="' + n.id + '">' +
       '<div class="thread-head">' +
         '<span class="thread-where">' + esc(n.title) + ' · ' + esc(fmtStamp(e.createdAt)) + '</span>' +
         '<button type="button" class="thread-open" data-thread-goto="' + e.id +

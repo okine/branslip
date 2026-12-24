@@ -18,6 +18,7 @@ import { Store } from './store.js';
 import { clearPendingAll, clearPendingForNode, resetImgObserver, resetImageHydration } from './image.js';
 import { clearMDCache } from './md.js';
 import { clearEarlierObs, clearLaterObs, clearScrollState } from './entries-jump.js';
+import { clearSearchCaches } from './search.js';
 
 /**
  * 整体运行时缓存清理。
@@ -27,6 +28,7 @@ export function clearRuntimeCaches(opts) {
   opts = opts || {};
   clearPendingAll();          // pending blobs + 所有 ObjectURL
   clearMDCache();             // Markdown 渲染缓存 + 字节计数
+  clearSearchCaches();        // 释放搜索文档 / 倒排索引 / 小写缓存
   clearEarlierObs();
   clearLaterObs();
   resetImgObserver();         // 断开旧 DOM 图片观察器，重建空观察器

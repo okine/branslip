@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::fs;
-use std::io::{BufWriter, Write};
-use std::path::{Path, PathBuf};
+use std::io::{BufWriter, ErrorKind, Write};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
@@ -11,130 +11,232 @@ struct DirEntry {
     kind: String,
 }
 
-#[tauri::command]
-fn list_dir(dir: String) -> Result<Vec<DirEntry>, String> {
-    let p = PathBuf::from(&dir);
-    let mut out = Vec::new();
-    let rd = fs::read_dir(&p).map_err(|e| e.to_string())?;
-    for ent in rd {
-        let ent = match ent { Ok(e) => e, Err(_) => continue };
-        let name = ent.file_name().to_string_lossy().to_string();
-        let kind = if ent.path().is_dir() { "dir" } else { "file" };
-        out.push(DirEntry { name, kind: kind.into() });
+/* 防止相对路径穿越（.. / 根路径 / Windows 盘符前缀）。
+   允许正常的多级相对子路径（如 attachments/img.png）。 */
+fn safe_join(dir: &str, rel: &str) -> Result<PathBuf, String> {
+    let base = PathBuf::from(dir);
+    let rel_p = Path::new(rel);
+    if rel_p.is_absolute() {
+        return Err(format!("非法路径（不允许绝对路径）: {}", rel));
     }
-    out.sort_by(|a, b| a.name.cmp(&b.name));
-    Ok(out)
-}
-
-#[tauri::command]
-fn read_text(dir: String, name: String) -> Result<String, String> {
-    let p = PathBuf::from(&dir).join(&name);
-    fs::read_to_string(&p).map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-fn write_text(dir: String, name: String, text: String) -> Result<(), String> {
-    let dirp = PathBuf::from(&dir);
-    if let Err(e) = fs::create_dir_all(&dirp) {
-        return Err(format!("创建目录失败: {} (目录: {})", e, dir));
-    }
-    
-    let final_p = dirp.join(&name);
-    let tmp_p = dirp.join(format!("{}.tmp", name));
-    
-    if let Err(e) = fs::write(&tmp_p, &text) {
-        return Err(format!("写入 .tmp 失败: {} (文件: {})", e, tmp_p.display()));
-    }
-    
-    // 修正未使用的变量警告，并改进错误处理
-        if final_p.exists() {
-            if let Err(e) = fs::remove_file(&final_p) {
-                // 打印具体的错误信息，方便定位
-                eprintln!("删除旧文件失败: {} (文件: {})", e, final_p.display());
-                    // 尝试去掉只读属性再删一次（防御性编程）
-            if let Ok(md) = fs::metadata(&final_p) {
-                let mut perms = md.permissions();
-                perms.set_readonly(false);
-                let _ = fs::set_permissions(&final_p, perms);
-            }
-            if let Err(e2) = fs::remove_file(&final_p) {
-                return Err(format!("覆盖旧文件失败: {} (文件: {})", e2, final_p.display()));
+    let mut out = base;
+    for comp in rel_p.components() {
+        match comp {
+            Component::Normal(seg) => out.push(seg),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(format!("非法路径（包含越界段）: {}", rel));
             }
         }
     }
-    
-    if let Err(e) = fs::rename(&tmp_p, &final_p) {
-        return Err(format!("重命名失败: {} (源: {}, 目标: {})", e, tmp_p.display(), final_p.display()));
+    Ok(out)
+}
+
+/* 判断两个路径是否指向同一个物理目录/文件（用于大小写不敏感文件系统上的仅改大小写重命名）。 */
+fn is_same_existing_path(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
     }
-    
-    Ok(())
-}
-
-#[tauri::command]
-fn read_bytes_b64(dir: String, rel: String) -> Result<String, String> {
-    use base64::Engine;
-    let p: PathBuf = Path::new(&dir).join(rel);
-    let bytes = fs::read(&p).map_err(|e| e.to_string())?;
-    Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
-}
-
-#[tauri::command]
-fn write_bytes(dir: String, name: String, b64: String) -> Result<(), String> {
-    use base64::Engine;
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(&b64).map_err(|e| e.to_string())?;
-
-    /* 必须写绝对路径：Android 的系统「保存」对话框给的是 content:// URI，
-       早先直接当路径用会变成相对路径、落到 / 上，报 "read only file system"。 */
-    let dirp = PathBuf::from(&dir);
-    if !dirp.is_absolute() {
-        return Err(format!(
-            "导出目录不是绝对路径（可能是 content:// URI）：{}", dir
-        ));
+    if let (Ok(ca), Ok(cb)) = (fs::canonicalize(a), fs::canonicalize(b)) {
+        return ca == cb;
     }
-    fs::create_dir_all(&dirp)
-        .map_err(|e| format!("创建目录失败：{}（{}）", dirp.display(), e))?;
-
-    let out = dirp.join(&name);
-    fs::write(&out, bytes)
-        .map_err(|e| format!("写入失败：{}（{}）", out.display(), e))
-}
-
-#[tauri::command]
-fn mkdir(dir: String, name: String) -> Result<(), String> {
-    fs::create_dir_all(PathBuf::from(&dir).join(&name))
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-fn exists(dir: String, name: String) -> Result<String, String> {
-    let p = PathBuf::from(&dir).join(&name);
-    if !p.exists() { return Ok(String::new()); }
-    if p.is_dir() { Ok("dir".into()) } else { Ok("file".into()) }
-}
-
-#[tauri::command]
-fn remove_entry(dir: String, name: String, recursive: bool) -> Result<(), String> {
-    let p = PathBuf::from(&dir).join(&name);
-    let md = fs::metadata(&p).map_err(|e| e.to_string())?;
-    if md.is_dir() {
-        if recursive { fs::remove_dir_all(&p).map_err(|e| e.to_string()) }
-        else { fs::remove_dir(&p).map_err(|e| e.to_string()) }
-    } else {
-        fs::remove_file(&p).map_err(|e| e.to_string())
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    {
+        if a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy()) {
+            return true;
+        }
     }
+    false
 }
 
 #[tauri::command]
-fn rename_path(from: String, to: String) -> Result<(), String> {
-    let f = PathBuf::from(&from);
-    let t = PathBuf::from(&to);
-    if t.exists() {
-        let md = fs::metadata(&t).map_err(|e| e.to_string())?;
-        if md.is_dir() { fs::remove_dir_all(&t).map_err(|e| e.to_string())?; }
-        else { fs::remove_file(&t).map_err(|e| e.to_string())?; }
-    }
-    fs::rename(&f, &t).map_err(|e| e.to_string())
+async fn list_dir(dir: String) -> Result<Vec<DirEntry>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let p = PathBuf::from(&dir);
+        let mut out = Vec::new();
+        let rd = fs::read_dir(&p).map_err(|e| e.to_string())?;
+        for ent in rd {
+            let ent = match ent { Ok(e) => e, Err(_) => continue };
+            let ft = match ent.file_type() { Ok(t) => t, Err(_) => continue };
+            /* 不跟随符号链接目录，防止扫描陷入循环 */
+            if ft.is_symlink() { continue; }
+            let name = ent.file_name().to_string_lossy().to_string();
+            let kind = if ft.is_dir() { "dir" } else { "file" };
+            out.push(DirEntry { name, kind: kind.into() });
+        }
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(out)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn read_text(dir: String, name: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let p = safe_join(&dir, &name)?;
+        fs::read_to_string(&p).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn write_text(dir: String, name: String, text: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let dirp = PathBuf::from(&dir);
+        if let Err(e) = fs::create_dir_all(&dirp) {
+            return Err(format!("创建目录失败: {} (目录: {})", e, dir));
+        }
+
+        let final_p = safe_join(&dir, &name)?;
+        let tmp_p = safe_join(&dir, &format!("{}.tmp", name))?;
+
+        /* 先写 .tmp 并 sync_all 落盘，确保断电不会留下 0 字节文件 */
+        {
+            let mut f = fs::File::create(&tmp_p)
+                .map_err(|e| format!("创建 .tmp 失败: {} (文件: {})", e, tmp_p.display()))?;
+            if let Err(e) = f.write_all(text.as_bytes()).and_then(|_| f.sync_all()) {
+                drop(f);
+                let _ = fs::remove_file(&tmp_p);
+                return Err(format!("写入 .tmp 失败: {} (文件: {})", e, tmp_p.display()));
+            }
+        }
+
+        /* 直接原子替换：Unix rename(2) 与现代 Rust Windows MoveFileExW(REPLACE_EXISTING)
+           均支持原位替换，绝不在 rename 前先删旧文件。 */
+        match fs::rename(&tmp_p, &final_p) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == ErrorKind::PermissionDenied && final_p.exists() => {
+                /* 仅在目标文件被标为只读时去掉只读属性重试，仍不先删旧文件 */
+                if let Ok(md) = fs::metadata(&final_p) {
+                    let mut perms = md.permissions();
+                    perms.set_readonly(false);
+                    let _ = fs::set_permissions(&final_p, perms);
+                }
+                fs::rename(&tmp_p, &final_p).map_err(|e2| {
+                    let _ = fs::remove_file(&tmp_p);
+                    format!("重命名失败: {} (源: {}, 目标: {})", e2, tmp_p.display(), final_p.display())
+                })
+            }
+            Err(e) => {
+                let _ = fs::remove_file(&tmp_p);
+                Err(format!("重命名失败: {} (源: {}, 目标: {})", e, tmp_p.display(), final_p.display()))
+            }
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn read_bytes_b64(dir: String, rel: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        use base64::Engine;
+        let p = safe_join(&dir, &rel)?;
+        let bytes = fs::read(&p).map_err(|e| e.to_string())?;
+        Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn write_bytes(dir: String, name: String, b64: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        use base64::Engine;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(&b64).map_err(|e| e.to_string())?;
+
+        /* 必须写绝对路径：Android 的系统「保存」对话框给的是 content:// URI，
+           早先直接当路径用会变成相对路径、落到 / 上，报 "read only file system"。 */
+        let dirp = PathBuf::from(&dir);
+        if !dirp.is_absolute() {
+            return Err(format!(
+                "导出目录不是绝对路径（可能是 content:// URI）：{}", dir
+            ));
+        }
+        fs::create_dir_all(&dirp)
+            .map_err(|e| format!("创建目录失败：{}（{}）", dirp.display(), e))?;
+
+        let out = safe_join(&dir, &name)?;
+        fs::write(&out, bytes)
+            .map_err(|e| format!("写入失败：{}（{}）", out.display(), e))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn mkdir(dir: String, name: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let p = safe_join(&dir, &name)?;
+        fs::create_dir_all(p).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn exists(dir: String, name: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let p = safe_join(&dir, &name)?;
+        if !p.exists() { return Ok(String::new()); }
+        if p.is_dir() { Ok("dir".into()) } else { Ok("file".into()) }
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn remove_entry(dir: String, name: String, recursive: bool) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let p = safe_join(&dir, &name)?;
+        let md = fs::symlink_metadata(&p).map_err(|e| e.to_string())?;
+        if md.is_dir() {
+            if recursive { fs::remove_dir_all(&p).map_err(|e| e.to_string()) }
+            else { fs::remove_dir(&p).map_err(|e| e.to_string()) }
+        } else {
+            fs::remove_file(&p).map_err(|e| e.to_string())
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn rename_path(from: String, to: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let f = PathBuf::from(&from);
+        let t = PathBuf::from(&to);
+        if !f.exists() {
+            return Err(format!("源路径不存在: {}", f.display()));
+        }
+        if f == t {
+            return Ok(());
+        }
+        /* 仅改大小写（Windows/macOS 大小写不敏感文件系统上 from 与 to 指向同一目录）：
+           绝不能 remove_dir_all(&t)（那会把源目录自己删光），改为两步经临时名重命名。 */
+        if is_same_existing_path(&f, &t) {
+            let parent = f.parent().ok_or_else(|| "无法获取父目录".to_string())?;
+            let nonce = ZIP_NEXT_ID.fetch_add(1, Ordering::Relaxed);
+            let tmp = parent.join(format!(".__szj_rename_tmp_{}_{}", std::process::id(), nonce));
+            fs::rename(&f, &tmp).map_err(|e| e.to_string())?;
+            if let Err(e) = fs::rename(&tmp, &t) {
+                let _ = fs::rename(&tmp, &f);
+                return Err(e.to_string());
+            }
+            return Ok(());
+        }
+        if t.exists() {
+            let md = fs::symlink_metadata(&t).map_err(|e| e.to_string())?;
+            if md.is_dir() { fs::remove_dir_all(&t).map_err(|e| e.to_string())?; }
+            else { fs::remove_file(&t).map_err(|e| e.to_string())?; }
+        }
+        fs::rename(&f, &t).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -223,38 +325,61 @@ fn default_storage_dir(app: tauri::AppHandle) -> Result<String, String> {
    Android 11+ 上「所有文件访问」没授予时，对 /storage/emulated/0 下
    任意目录这里都会 EACCES —— 用它判断权限，不需要任何 Android API。 */
 #[tauri::command]
-fn can_write_dir(dir: String) -> bool {
-    let p = PathBuf::from(&dir);
-    if fs::create_dir_all(&p).is_err() { return false; }
-    let probe = p.join(".shizhijian-write-probe");
-    match fs::write(&probe, b"") {
-        Ok(_) => { let _ = fs::remove_file(&probe); true }
-        Err(_) => false,
-    }
+async fn can_write_dir(dir: String) -> bool {
+    tauri::async_runtime::spawn_blocking(move || {
+        let p = PathBuf::from(&dir);
+        if fs::create_dir_all(&p).is_err() { return false; }
+        let probe = p.join(".shizhijian-write-probe");
+        match fs::write(&probe, b"") {
+            Ok(_) => { let _ = fs::remove_file(&probe); true }
+            Err(_) => false,
+        }
+    })
+    .await
+    .unwrap_or(false)
 }
 
 /* 换存储目录时把旧目录整棵树复制过去（迁移用）。返回复制的文件数。 */
 #[tauri::command]
-fn copy_dir_tree(from: String, to: String) -> Result<u32, String> {
-    fn rec(src: &Path, dst: &Path, n: &mut u32) -> std::io::Result<()> {
-        fs::create_dir_all(dst)?;
-        for ent in fs::read_dir(src)? {
-            let ent = ent?;
-            let p = ent.path();
-            let q = dst.join(ent.file_name());
-            if p.is_dir() {
-                rec(&p, &q, n)?;
-            } else {
-                fs::copy(&p, &q)?;
-                *n += 1;
-            }
+async fn copy_dir_tree(from: String, to: String) -> Result<u32, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let src_root = PathBuf::from(&from);
+        let dst_root = PathBuf::from(&to);
+        let c_src = fs::canonicalize(&src_root)
+            .map_err(|e| format!("源目录不可访问：{}", e))?;
+        fs::create_dir_all(&dst_root)
+            .map_err(|e| format!("创建目标目录失败：{}", e))?;
+        let c_dst = fs::canonicalize(&dst_root)
+            .map_err(|e| format!("目标目录不可访问：{}", e))?;
+        if c_dst.starts_with(&c_src) {
+            return Err("目标目录不能位于源目录内部".into());
         }
-        Ok(())
-    }
-    let mut n = 0u32;
-    rec(&PathBuf::from(&from), &PathBuf::from(&to), &mut n)
-        .map_err(|e| format!("复制失败：{}", e))?;
-    Ok(n)
+
+        fn rec(src: &Path, dst: &Path, n: &mut u32) -> std::io::Result<()> {
+            fs::create_dir_all(dst)?;
+            for ent in fs::read_dir(src)? {
+                let ent = ent?;
+                let ft = ent.file_type()?;
+                /* 跳过符号链接，防止循环递归或读取外部文件 */
+                if ft.is_symlink() { continue; }
+                let p = ent.path();
+                let q = dst.join(ent.file_name());
+                if ft.is_dir() {
+                    rec(&p, &q, n)?;
+                } else if ft.is_file() {
+                    fs::copy(&p, &q)?;
+                    *n += 1;
+                }
+            }
+            Ok(())
+        }
+        let mut n = 0u32;
+        rec(&c_src, &c_dst, &mut n)
+            .map_err(|e| format!("复制失败：{}", e))?;
+        Ok(n)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /* ---------- 流式写盘（ZIP 导出用） ----------
@@ -270,39 +395,51 @@ fn zip_writers() -> &'static Mutex<HashMap<u64, BufWriter<fs::File>>> {
 }
 
 #[tauri::command]
-fn zip_writer_open(path: String) -> Result<u64, String> {
-    let p = PathBuf::from(&path);
-    if !p.is_absolute() {
-        return Err(format!("导出路径不是绝对路径：{}", path));
-    }
-    if let Some(dir) = p.parent() {
-        fs::create_dir_all(dir).map_err(|e| format!("创建目录失败：{}（{}）", dir.display(), e))?;
-    }
-    let f = fs::File::create(&p).map_err(|e| format!("创建文件失败：{}（{}）", p.display(), e))?;
-    let id = ZIP_NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    let mut map = zip_writers().lock().map_err(|e| e.to_string())?;
-    map.insert(id, BufWriter::with_capacity(1 << 20, f));
-    Ok(id)
+async fn zip_writer_open(path: String) -> Result<u64, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let p = PathBuf::from(&path);
+        if !p.is_absolute() {
+            return Err(format!("导出路径不是绝对路径：{}", path));
+        }
+        if let Some(dir) = p.parent() {
+            fs::create_dir_all(dir).map_err(|e| format!("创建目录失败：{}（{}）", dir.display(), e))?;
+        }
+        let f = fs::File::create(&p).map_err(|e| format!("创建文件失败：{}（{}）", p.display(), e))?;
+        let id = ZIP_NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let mut map = zip_writers().lock().map_err(|e| e.to_string())?;
+        map.insert(id, BufWriter::with_capacity(1 << 20, f));
+        Ok(id)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn zip_writer_append(id: u64, b64: String) -> Result<(), String> {
-    use base64::Engine;
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(&b64).map_err(|e| e.to_string())?;
-    let mut map = zip_writers().lock().map_err(|e| e.to_string())?;
-    let w = map.get_mut(&id).ok_or_else(|| format!("写入句柄不存在：{}", id))?;
-    w.write_all(&bytes).map_err(|e| format!("写入失败：{}", e))
+async fn zip_writer_append(id: u64, b64: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        use base64::Engine;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(&b64).map_err(|e| e.to_string())?;
+        let mut map = zip_writers().lock().map_err(|e| e.to_string())?;
+        let w = map.get_mut(&id).ok_or_else(|| format!("写入句柄不存在：{}", id))?;
+        w.write_all(&bytes).map_err(|e| format!("写入失败：{}", e))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn zip_writer_close(id: u64) -> Result<u64, String> {
-    let mut map = zip_writers().lock().map_err(|e| e.to_string())?;
-    let mut w = map.remove(&id).ok_or_else(|| format!("写入句柄不存在：{}", id))?;
-    w.flush().map_err(|e| format!("flush 失败：{}", e))?;
-    let f = w.into_inner().map_err(|e| format!("关闭失败：{}", e))?;
-    let n = f.metadata().map(|m| m.len()).unwrap_or(0);
-    Ok(n)
+async fn zip_writer_close(id: u64) -> Result<u64, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut map = zip_writers().lock().map_err(|e| e.to_string())?;
+        let mut w = map.remove(&id).ok_or_else(|| format!("写入句柄不存在：{}", id))?;
+        w.flush().map_err(|e| format!("flush 失败：{}", e))?;
+        let f = w.into_inner().map_err(|e| format!("关闭失败：{}", e))?;
+        let n = f.metadata().map(|m| m.len()).unwrap_or(0);
+        Ok(n)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /* 兜底退出：窗口销毁被 ACL 拒绝时（少见，但真发生过），

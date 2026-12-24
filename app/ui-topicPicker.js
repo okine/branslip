@@ -73,7 +73,8 @@ export function openTopicPicker(opts) {
     : '';
 
   const optionHtml = opts.optionLabel
-    ? '<label class="picker-option"><input type="checkbox" data-picker-option>' +
+    ? '<label class="picker-option"><input type="checkbox" data-picker-option' +
+      (opts.optionChecked ? ' checked' : '') + '>' +
       '<span>' + esc(opts.optionLabel) +
       (opts.optionHint ? '<small>' + esc(opts.optionHint) + '</small>' : '') +
       '</span></label>'

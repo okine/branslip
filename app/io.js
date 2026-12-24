@@ -46,23 +46,46 @@ import { PLATFORM } from './platform.js';
 
 export async function findOrphanAttachments(node) {
   if (!node || !node._dir) return [];
+  if (node.silent && !node._entriesLoaded) {
+    throw new Error('静默话题尚未加载，无法检查未引用的图片');
+  }
+  const hasDir = await Storage.exists(node._dir, 'attachments');
+  if (hasDir !== 'dir') return [];
   let adir;
   try { adir = await Storage.getDir(node._dir, 'attachments'); }
   catch (e) { return []; }
 
-  /* 1. 收集本话题所有 entry 文本里引用的文件名 */
+  /* 1. 收集本话题所有 entry 文本里引用的文件名（含未加载月份的流式只读扫描，防误删历史图片） */
   const used = new Set();
-  for (const e of node.entries) {
-    for (const r of imageRefs(e.text)) {
+  const collectRefs = text => {
+    for (const r of imageRefs(text)) {
       if (r.path && r.path.startsWith('attachments/')) {
         used.add(r.path.slice('attachments/'.length));
       }
+    }
+  };
+  for (const e of node.entries) collectRefs(e.text);
+
+  if (node._allLoaded === false && Array.isArray(node._entryFiles) && node._entryFiles.length) {
+    const loaded = node._loadedFiles instanceof Set ? node._loadedFiles : null;
+    for (const fn of node._entryFiles) {
+      if (loaded && loaded.has(fn)) continue;
+      let txt;
+      try {
+        txt = await Storage.readText(node._dir, fn);
+      } catch (e) {
+        throw new Error('读取历史月份失败，已中止清理未引用图片：' + fn);
+      }
+      collectRefs(txt);
     }
   }
 
   /* 2. 遍历附件目录，看哪些没被引用 */
   const orphans = [];
-  for (const { name, kind } of await Storage.listEntries(adir)) {
+  let items = [];
+  try { items = await Storage.listEntries(adir); }
+  catch (e) { return []; }
+  for (const { name, kind } of items) {
     if (kind === 'file' && !used.has(name)) orphans.push(name);
   }
   return orphans;
@@ -144,13 +167,19 @@ export function dirOf(node) {
   export const isReservedDir = name =>
     name.startsWith('.') || RESERVED_DIRS.has(name);
 
-export async function uniqueName(parentDir, base) {
-  const used = new Set();
+export async function uniqueName(parentDir, base, opts) {
+  const ignoreLower = opts && opts.ignoreName
+    ? String(opts.ignoreName).toLowerCase() : null;
+  const usedLower = new Set();
   const items = await Storage.listEntries(parentDir);
-  for (const it of items) used.add(it.name);
-  if (!used.has(base)) return base;
+  for (const it of items) {
+    const low = String(it.name).toLowerCase();
+    if (ignoreLower !== null && low === ignoreLower) continue;
+    usedLower.add(low);
+  }
+  if (!usedLower.has(base.toLowerCase())) return base;
   let k = 2;
-  while (used.has(base + ' ' + k)) k++;
+  while (usedLower.has((base + ' ' + k).toLowerCase())) k++;
   return base + ' ' + k;
 }
 
@@ -161,21 +190,15 @@ export async function moveDir(src, dstParent, name) {
     return to;
   }
 
-  /* ── Web：原逻辑不变 ── */
+  /* ── Web：只复制不破坏源目录（「复制成功才返回；源目录由调用方负责删」）。
+     不能用 fh.move：若后续文件失败，catch 删除目标目录会把已移走的文件永久毁掉。 ── */
   const dir = await Storage.getDir(dstParent, name, { create: true });
   const items = await Storage.listEntries(src);
   try {
     for (const { name: n, kind } of items) {
       if (kind === 'file') {
-        let moved = false;
-        try {
-          const fh = await src.getFileHandle(n);
-          if (fh.move) { await fh.move(dir, n); moved = true; }
-        } catch (e) { /* fh.move 不存在 → 走复制 */ }
-        if (!moved) {
-          const f = await Storage.getFile(src, n);
-          await Storage.writeBlob(dir, n, f);
-        }
+        const f = await Storage.getFile(src, n);
+        await Storage.writeBlob(dir, n, f);
       } else {
         const sub = await Storage.getDir(src, n);
         await moveDir(sub, dir, n);
@@ -228,45 +251,51 @@ export async function resolveFile(dir, relPath) {
  * - 都没有 → `create` 时新建 `_trash`；否则抛错
  */
 export async function getTrashDir(create = false) {
-  try {
-    return await Storage.getDir(Store.dir, TRASH_DIR, create ? { create: true } : {});
-  } catch (e) {
-    if (!Store.dir) throw e;
+  if (!Store.dir) throw new DOMException('目录未连接', 'NotFoundError');
 
-    /* 2. 回退 .trash */
-    let oldDir = null;
-    try {
-      oldDir = await Storage.getDir(Store.dir, TRASH_DIR_OLD);
-    } catch (e2) {
-      throw e;   /* 都没有，抛原始错误 */
-    }
-
-    /* 3. 迁移：只在 create 时做，避免读操作改磁盘 */
-    if (create) {
-      try {
-        const newDir = await Storage.getDir(Store.dir, TRASH_DIR, { create: true });
-        const items = await Storage.listEntries(oldDir);
-        for (const { name, kind } of items) {
-          if (kind === 'directory') {
-            const sub = await Storage.getDir(oldDir, name);
-            await moveDir(sub, newDir, name);
-          } else {
-            const f = await Storage.getFile(oldDir, name);
-            await Storage.writeBlob(newDir, name, f);
-          }
-        }
-        await Storage.removeEntry(Store.dir, TRASH_DIR_OLD, { recursive: true });
-        console.log('[trash] 已把 .trash 迁移到 _trash');
-        return newDir;
-      } catch (migrateErr) {
-        console.warn('[trash] 迁移失败，继续用 .trash', migrateErr);
-        return oldDir;
-      }
-    }
-
-    /* 4. 只读场景直接返回旧句柄 */
-    return oldDir;
+  /* 1. 显式判断存在性：避免 create=true 直接新建空 _trash 跳过 .trash 迁移，
+        也避免 Tauri 下 getDir 不校验存在性导致 .trash 永远不回退。 */
+  if ((await Storage.exists(Store.dir, TRASH_DIR)) === 'dir') {
+    return Storage.getDir(Store.dir, TRASH_DIR);
   }
+
+  /* 2. 回退旧 .trash */
+  if ((await Storage.exists(Store.dir, TRASH_DIR_OLD)) === 'dir') {
+    const oldDir = await Storage.getDir(Store.dir, TRASH_DIR_OLD);
+    if (!create) return oldDir;
+
+    /* 3. 迁移 .trash → _trash（仅在 create=true 时执行） */
+    try {
+      if (PLATFORM.isTauri) {
+        const moved = await Storage.moveDirTo(oldDir, Store.dir, TRASH_DIR);
+        console.log('[trash] 已把 .trash 迁移到 _trash');
+        return moved;
+      }
+      const newDir = await Storage.getDir(Store.dir, TRASH_DIR, { create: true });
+      const items = await Storage.listEntries(oldDir);
+      for (const { name, kind } of items) {
+        if (kind === 'directory') {
+          const sub = await Storage.getDir(oldDir, name);
+          await moveDir(sub, newDir, name);
+        } else {
+          const f = await Storage.getFile(oldDir, name);
+          await Storage.writeBlob(newDir, name, f);
+        }
+      }
+      await Storage.removeEntry(Store.dir, TRASH_DIR_OLD, { recursive: true });
+      console.log('[trash] 已把 .trash 迁移到 _trash');
+      return newDir;
+    } catch (migrateErr) {
+      console.warn('[trash] 迁移失败，继续用 .trash', migrateErr);
+      return oldDir;
+    }
+  }
+
+  /* 4. 两者都不存在 */
+  if (create) {
+    return Storage.getDir(Store.dir, TRASH_DIR, { create: true });
+  }
+  throw new DOMException('回收站目录不存在', 'NotFoundError');
 }
 export async function copyAttachment(fromDir, toDir, relPath) {
   const segs = relPath.split('/').map(s => s.trim()).filter(Boolean);
@@ -288,16 +317,35 @@ export async function copyAttachment(fromDir, toDir, relPath) {
 export async function writeMonthFile(node, mk, opts) {
   const allowDelete = !opts || opts.allowDelete !== false;
   const fname = monthFileName(mk);
+  const partial = node && node._loadedFiles instanceof Set && node._allLoaded === false;
+  const monthLoaded = !partial || node._loadedFiles.has(fname);
   const entries = node.entries.filter(e => monthKeyOfEntry(e) === mk);
   if (!entries.length) {
     if (!allowDelete) return;
+    if (!monthLoaded) {
+      /* 守卫 1：未加载月份在内存中无条目不代表磁盘为空，严禁删除 */
+      return;
+    }
     if (node._loadErrors && node._loadErrors.has(fname)) {
       console.warn('[writeMonthFile] 拒绝删除：该月文件本次扫描时解析失败',
         node.title, fname);
       return;
     }
     try { await Storage.removeEntry(node._dir, fname); } catch (e) {}
+    if (Array.isArray(node._entryFiles)) {
+      const idx = node._entryFiles.indexOf(fname);
+      if (idx >= 0) node._entryFiles.splice(idx, 1);
+    }
+    if (node._loadedFiles instanceof Set) node._loadedFiles.delete(fname);
     return;
+  }
+  if (!monthLoaded) {
+    /* 守卫 1：若磁盘上已存在该未加载月份文件，拒绝覆写以防覆盖历史记录；
+       若是盘上尚不存在的新月份文件，则允许创建并登记进 _loadedFiles/_entryFiles。 */
+    const diskKind = await Storage.exists(node._dir, fname);
+    if (diskKind === 'file') {
+      throw new Error('目标月份尚未加载，拒绝覆写：' + fname);
+    }
   }
   let md = '# ' + node.title + ' · ' + mk + '\n';
   for (const e of entries) {
@@ -308,6 +356,11 @@ export async function writeMonthFile(node, mk, opts) {
     md += escapeEntryBody(e.text);
   }
   await atomicWriteText(node._dir, fname, md);
+  if (node._loadedFiles instanceof Set) node._loadedFiles.add(fname);
+  if (Array.isArray(node._entryFiles) && !node._entryFiles.includes(fname)) {
+    node._entryFiles.push(fname);
+    node._entryFiles.sort((a, b) => (a === ENTRY_FILE ? -1 : b === ENTRY_FILE ? 1 : a.localeCompare(b)));
+  }
 }
 
 export async function appendMonthEntry(node, e) {
@@ -337,10 +390,16 @@ export async function appendMonthEntry(node, e) {
     escapeEntryBody(e.text);
 
   await atomicWriteText(node._dir, fname, md);
+  if (Array.isArray(node._entryFiles) && !node._entryFiles.includes(fname)) {
+    node._entryFiles.push(fname);
+    node._entryFiles.sort((a, b) => (a === ENTRY_FILE ? -1 : b === ENTRY_FILE ? 1 : a.localeCompare(b)));
+  }
 }
 
 export async function ensureMonthMigrated(node) {
   if (!node._hasOldFile) return;
+  /* 未加载旧单文件 _记录.md 时绝不提前迁移或删除它 */
+  if (node._loadedFiles instanceof Set && !node._loadedFiles.has(ENTRY_FILE)) return;
   const byMonth = {};
   for (const e of node.entries) {
     const mk = monthKeyOfEntry(e);

@@ -13,6 +13,7 @@
  */
 
 import { Storage } from './storage.js';
+import { PLATFORM } from './platform.js';
 import { $, esc, uid } from './utils.js';
 import { I } from './icons.js';
 import { Store, draftTopicIds } from './store.js';
@@ -20,8 +21,9 @@ import { Mutate } from './mutate.js';
 import { imgStamp,stampForWrite, nextCreatedAtMs, CLOCK_DRIFT_THRESHOLD } from './format.js';
 import { buildRef, stripQuoteHeader, imageRefs } from './md.js';
 import { appendMonthEntry } from './io.js';
+import { loadLatestMonths } from './loader.js';
 import {
-  processImage, getImageURL,
+  processImage, getImageURL, peekImageURL,
   stageImage, discardImage, takePendingBlob,
   pendingPathsOf, clearPendingForNode,   // ← 从 image.js 来
 } from './image.js';
@@ -254,11 +256,20 @@ async function send() {
     return;
   }
   const n = findNode(Store.ui.selectedId); if (!n) return;
+  if (n.silent && !n._entriesLoaded) {
+    toast('静默话题尚未加载记录，请先点击「加载记录」');
+    return;
+  }
   if (n._pending) { toast('话题正在创建中，请稍候…'); return; }
   const v = ta.value.trim(); if (!v) return;
+  const targetId = n.id;
 
   sending = true;
   try {
+    /* 懒加载话题若尚未完成最新月份加载，先等待其最新月就绪再追加，防止时间戳/月份状态错乱 */
+    if (!n._entriesLoaded && n._dir && Array.isArray(n._entryFiles) && n._entryFiles.length) {
+      await loadLatestMonths(n);
+    }
     const text = buildEntryText(v, n, replyTo, relevanceTo);
     const e = Store.addEntry(n, { id: uid(), text, createdAt: nextCreatedAt(n) });
     const addBid = Mutate.entryBlockId(e);
@@ -273,26 +284,30 @@ async function send() {
 
     /* 写盘成功后才算发送成功；失败时把内存里的 entry 回滚。 */
     const r = await enqueue(() => appendMonthEntry(n, e));
+    const stillHere = Store.ui.selectedId === targetId && !Store.ui.merged;
     if (!r.ok) {
       Store.removeEntry(n, e.id);
-      updateTopCount();
-      ta.value = v;
-      autoGrow();
-      Store.ui.drafts.set(n.id, v);
-      toast('发送失败，已恢复到输入框：' +
+      Store.ui.drafts.set(targetId, v);
+      if (stillHere) {
+        updateTopCount();
+        ta.value = v;
+        autoGrow();
+      }
+      toast('发送失败，已恢复到草稿：' +
         ((r.err && r.err.message) || r.err || '磁盘写入失败'));
       return;
     }
 
-    ta.value = '';
-    ta.style.height = 'auto';
-    refreshPreview();
-    /* 发送成功，清掉该话题的草稿 */
-    const curId = Store.ui.selectedId;
-    if (curId) Store.ui.drafts.delete(curId);
-    appendEntry(n, e);
-    updateTopCount();
-    ta.focus();
+    /* 发送成功，只清掉发送目标话题的草稿；若期间已切换话题，不污染新话题的输入框和列表 */
+    Store.ui.drafts.delete(targetId);
+    if (stillHere) {
+      ta.value = '';
+      ta.style.height = 'auto';
+      refreshPreview();
+      appendEntry(n, e);
+      updateTopCount();
+      ta.focus();
+    }
   } catch (err) {
     console.error('[send] 出错', err);
     toast('发送失败：' + (err.message || err));
@@ -312,8 +327,24 @@ ta.addEventListener('input', () => {
     else Store.ui.drafts.delete(cur);
   }
 });
+/**
+ * 判断输入框按下按键时是否应当触发发送。
+ * Android 端一律返回 false（输入法回车保持换行，仅点击发送键可发送）。
+ */
+export function shouldSendOnEnter(e, isAndroid = PLATFORM.isAndroid) {
+  if (isAndroid) return false;
+  return !!(e && e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229);
+}
+
+if (PLATFORM.isAndroid) {
+  /* 提示 Android 软键盘把确认键显示为换行，仅由发送按钮提交 */
+  if (ta) ta.setAttribute('enterkeyhint', 'enter');
+  const sb = $('#sendBtn');
+  if (sb) sb.title = '发送';
+}
+
 ta.addEventListener('keydown', e => {
-  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
+  if (shouldSendOnEnter(e)) {
     e.preventDefault(); send();
   }
 });
@@ -333,26 +364,24 @@ export function restoreDraft(nodeId) {
  * 图片预览条
  * ============================================================ */
 
-function previewKey(node, path) { return node.id + '\u0000' + path; }
+function applyPreviewResult(node, path, url) {
+  const chip = previewBox.querySelector(
+    '.attach-chip[data-node="' + node.id + '"][data-path="' + CSS.escape(path) + '"]'
+  );
+  if (!chip) return;
+  if (typeof url === 'string') {
+    const img = chip.querySelector('img');
+    if (img && !img.src) { img.src = url; }
+    chip.classList.remove('loading', 'failed');
+  } else if (url === false) {
+    chip.classList.remove('loading');
+    chip.classList.add('failed');
+  }
+}
 
 function ensurePreviewURL(node, path) {
-  const key = previewKey(node, path);
-  if (Store.urlCache.has(key)) return;
-
   /* 走统一入口，不再自己 resolveFile + createObjectURL */
-  getImageURL(node, path).then(url => {
-    const chip = previewBox.querySelector(
-      '.attach-chip[data-node="' + node.id + '"][data-path="' + CSS.escape(path) + '"]'
-    );
-    if (!chip) return;
-    if (url) {
-      const img = chip.querySelector('img');
-      if (img && !img.src) { img.src = url; chip.classList.remove('loading'); }
-    } else {
-      chip.classList.remove('loading');
-      chip.classList.add('failed');
-    }
-  });
+  getImageURL(node, path).then(url => applyPreviewResult(node, path, url));
 }
 
 let previewRaf = null;
@@ -405,19 +434,23 @@ function _refreshPreview() {
     const at = previewBox.children[i];
     if (at !== chip) previewBox.insertBefore(chip, at || null);
 
-    const url = Store.urlCache.get(previewKey(node, p));
+    const url = peekImageURL(node, p);
     if (typeof url === 'string') {
       const img = chip.querySelector('img');
-      if (!img.src) { img.src = url; chip.classList.remove('loading'); }
+      if (img && !img.src) { img.src = url; }
+      chip.classList.remove('loading', 'failed');
     } else if (url === undefined) {
+      chip.dataset.urlBound = '1';
       ensurePreviewURL(node, p);
     } else if (url === false) {
       chip.classList.remove('loading'); chip.classList.add('failed');
-    } else {
-      /* Promise —— 加载中，什么都不做 */
+    } else if (url && typeof url.then === 'function') {
+      /* 进行中的 Promise：补挂一次回调，避免首次加载完成后 chip 永久停在 loading */
+      if (!chip.dataset.urlBound) {
+        chip.dataset.urlBound = '1';
+        url.then(res => applyPreviewResult(node, p, res));
+      }
     }
-    /* url === null   → 加载中
-       url === false  → 已失败 */
   });
 }
 
@@ -461,21 +494,31 @@ async function attachFiles(files) {
   if (Store.ui.merged) { toast('时间流视图下不能插入图片'); return; }
   const n = findNode(Store.ui.selectedId);
   if (!n) { toast('请先选择一个话题'); return; }
+  if (n.silent && !n._entriesLoaded) { toast('静默话题尚未加载记录，请先点击「加载记录」'); return; }
   if (n._pending) { toast('话题正在创建中，请稍候…'); return; }
   if (!Store.fs.ready) { toast('尚未连接文件夹'); return; }
   const imgs = files.filter(f => f.type && f.type.startsWith('image/'));
   if (!imgs.length) { toast('只支持图片文件'); return; }
 
+  const targetId = n.id;
+  let inserted = 0;
   for (const f of imgs) {
     const { blob, ext } = await processImage(f);
+    if (Store.ui.selectedId !== targetId || Store.ui.merged) {
+      toast('已切换话题，取消剩余图片插入');
+      break;
+    }
     const name = 'img-' + imgStamp() + '-' + uid().slice(-4) + '.' + ext;
     const path = 'attachments/' + name;
     stageImage(n, path, blob, name);
     insertRef('![](attachments/' + name + ')');
     refreshPreview();
+    inserted++;
   }
-  toast('已插入 ' + imgs.length + ' 张图片');
-  ta.focus();
+  if (inserted > 0) {
+    toast('已插入 ' + inserted + ' 张图片');
+    ta.focus();
+  }
 }
 
 ta.addEventListener('paste', e => {
@@ -570,23 +613,5 @@ window.addEventListener('drop', e => {
   });
 })();
 
-/* ============================================================
- * 离开前提醒
- * ============================================================ */
-
-window.addEventListener('beforeunload', e => {
-  const draftCount = draftTopicIds().length;
-  const editing = !!(Store.ui.editingEntry || Store.ui.renaming || Store.ui.creatingParent);
-  const busy = Store.fs.pending > 0;
-  if (!draftCount && !editing && !busy) return;
-
-  if (!document.title.startsWith('⚠')) {
-    if (busy)            document.title = '⚠ 磁盘写入中 · ' + document.title;
-    else if (draftCount) document.title = '⚠ 有未发送的草稿 · ' + document.title;
-  }
-
-  e.preventDefault();
-  e.returnValue = '';
-  return '';
-});
+/* 离开前提醒统一由 writer.js 的 installExitGuard 接管（兼容浏览器与 Tauri 窗口关闭） */
 

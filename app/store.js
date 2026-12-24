@@ -153,6 +153,33 @@ function unindexNode(n) {
   _state.dataRevision++;
 }
 
+function indexEntries(n, list) {
+  if (!n || !Array.isArray(list) || !list.length) return;
+  for (const e of list) {
+    const rec = { e, node: n };
+    _state.entryIndex.set(e.id, rec);
+    _state.blockIndex.set(Mutate.entryBlockId(e), rec);
+  }
+  _state.dataRevision++;
+}
+
+function unindexEntries(list) {
+  if (!Array.isArray(list) || !list.length) return;
+  for (const e of list) {
+    const curE = _state.entryIndex.get(e.id);
+    if (curE && curE.e === e) _state.entryIndex.delete(e.id);
+    const bid = Mutate.entryBlockId(e);
+    const curB = _state.blockIndex.get(bid);
+    if (curB && curB.e === e) _state.blockIndex.delete(bid);
+  }
+  _state.dataRevision++;
+}
+
+function unindexNodeEntries(n) {
+  if (!n || !Array.isArray(n.entries) || !n.entries.length) return;
+  unindexEntries(n.entries);
+}
+
 function indexEntry(e, n)  {
   const rec = { e, node: n };
   _state.entryIndex.set(e.id, rec);
@@ -215,6 +242,9 @@ function resetViewState() {
   u.drafts.clear();
   u.altIndex.clear();
   u.multiSelect.clear();
+  u.lastMultiClick = null;
+  u.expandedFolds.clear();
+  u.merged = null;
   u.editingEntry = null;
   u.renaming = null;
   u.creatingParent = null;
@@ -252,6 +282,7 @@ export const Store = {
   setDir,
   rebuildIndex,
   indexNode, unindexNode, indexEntry,
+  indexEntries, unindexEntries, unindexNodeEntries,
   /* ★ 原子变更 —— 新代码只用这三个，别再手写 indexEntry/Entry 配对 */
   addEntry, insertSorted, removeEntry,
 };

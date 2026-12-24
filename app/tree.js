@@ -37,24 +37,29 @@ import { enqueue } from './writer.js';
 import { resetMeta } from './meta-row.js';
 import { Storage } from './storage.js';
 import {
-  toast, openMenu, openMenuAt, toggleMenu, closeMenu,
-  closeSide, hasModal, confirmDialog
+  toast, openMenuAt, toggleMenu, closeMenu,
+  openSide, closeSide, hasModal, confirmDialog
 } from './ui.js';
 import { openMovePicker, openTopicPicker } from './ui-topicPicker.js';
 import { clearSearch } from './search.js';
-import { listSenders } from './md.js';
+import { listSenders, parseSenderPrefix } from './md.js';
 import {
-  findNode, findParent,  pOf, isDesc, subtreeIds,
+  findNode, findParent, pOf, isDesc, subtreeIds, walk,
 } from './tree-utils.js';
 import { renderEntries } from './entries.js';
-import { updateScrollBtn, jumpToBlock, jumpToStamp, jumpToRow, settleBottom } from './entries-jump.js';
+import {
+  loadLatestMonths, loadSpecificMonth, evictOldTopics,
+  loadSilentTopic, unloadSilentTopic,
+} from './loader.js';
+import {
+  updateScrollBtn, jumpToBlock, jumpToStamp, settleBottom,
+  recallScroll, recallAnchor, flushScroll, rememberScroll,
+  restoreTopAnchor, settleTopAnchor, captureAnchorFor,
+} from './entries-jump.js';
 import { setReply, setRelevance, restoreDraft } from './composer.js';
-import { recallScroll, flushScroll, rememberScroll, restoreTopAnchor, settleTopAnchor, captureAnchorFor } from './entries-jump.js';
 
 import * as treeRender from './tree-render.js';
-import {
-  renderTree, bindTreeRender,
-} from './tree-render.js';
+const { renderTree, bindTreeRender } = treeRender;
 import {
   addNode, renameNode, moveNode,  confirmDeleteTopic,
   wireTreeOps,
@@ -187,13 +192,21 @@ export function select(id, opts) {
      这里补一次，保证图片预览条不会残留上一个话题的附件。 */
   D.refreshPreview();
   D.savePrefs();
+  const curNode = Store.node(id);
+  const needLazyLoad = !!(curNode && !curNode.silent && !curNode._entriesLoaded &&
+    curNode._dir && Array.isArray(curNode._entryFiles) && curNode._entryFiles.length > 0);
+  if (curNode && curNode._entriesLoaded) {
+    curNode._lastAccessAt = Date.now();
+    evictOldTopics(curNode.id);
+  }
+
   D.renderAll();
   closeSide();
   /* ★ 记录刚进入的视图。
      返回时 popstate 恢复到上一条 viewHistory，即"上一个话题"。 */
   if (!opts.skipHistory) {
     const sc = $('#entriesScroll');
-    const saved = recallScroll(id, Store.node(id));
+    const saved = recallScroll(id, curNode);
     pushViewState({
       nodeId: id,
       scrollTop: opts.anchor ? 0 : ((saved != null) ? saved : (sc ? sc.scrollHeight : 0)),
@@ -201,31 +214,55 @@ export function select(id, opts) {
       stamp: opts.anchor && opts.anchor.stamp || null,
     });
   }
-  if (opts.anchor) { queueAnchorJump(id, opts.anchor); return; }
-  if (opts.noScrollRestore) return;
-  requestAnimationFrame(() => {
-    if (seq !== navSeq) return;
-    const s = $('#entriesScroll'); if (!s) return;
-    const node = Store.node(id);
-    const anchor = (!wasMerged && node && node.scroll && node.scroll.id) ? node.scroll : null;
-    /* 优先按「顶部那条记录 + 像素偏移」还原：清缓存/改分页后像素位置会变 */
-    const okAnchor = anchor ? restoreTopAnchor(anchor) : false;
-    let needBottom = false;
-    if (!okAnchor) {
-      const saved = wasMerged ? null : recallScroll(id, Store.node(id));
-      const target = saved != null ? saved : s.scrollHeight;
-      needBottom = saved == null;
-      s.scrollTo({ top: target, behavior: 'instant' });
-    }
+
+  const restoreScrollPosition = () => {
+    if (opts.anchor) { queueAnchorJump(id, opts.anchor); return; }
+    if (opts.noScrollRestore) return;
     requestAnimationFrame(() => {
       if (seq !== navSeq) return;
-      if (anchor) settleTopAnchor(anchor, 4, () => seq === navSeq);
-      /* 新话题/无位置记忆的话题：初始 scrollHeight 可能还没算上图片和懒渲染，
-         这里继续贴底，等图片水合、内容变高后再落到底。 */
-      if (needBottom) settleBottom(s);
-      updateScrollBtn();
+      const s = $('#entriesScroll'); if (!s) return;
+      const node = Store.node(id);
+      const anchor = !wasMerged ? recallAnchor(id, node) : null;
+      /* 优先按「顶部那条记录（id / blockId）+ 像素偏移」还原：跨重启/懒加载仍精准 */
+      const okAnchor = anchor ? restoreTopAnchor(anchor) : false;
+      let needBottom = false;
+      if (!okAnchor) {
+        const saved = wasMerged ? null : recallScroll(id, node);
+        const target = saved != null ? saved : s.scrollHeight;
+        needBottom = saved == null;
+        s.scrollTo({ top: target, behavior: 'instant' });
+      }
+      requestAnimationFrame(() => {
+        if (seq !== navSeq) return;
+        if (anchor && okAnchor) settleTopAnchor(anchor, 4, () => seq === navSeq);
+        /* 新话题/无位置记忆的话题：初始 scrollHeight 可能还没算上图片和懒渲染，
+           这里继续贴底，等图片水合、内容变高后再落到底。 */
+        if (needBottom) settleBottom(s);
+        updateScrollBtn();
+      });
     });
-  });
+  };
+
+  if (needLazyLoad) {
+    /* 阶段一按月懒加载：先读最新 1-2 个月（若有跳转目标或上次阅读锚点月份则顺带加载） */
+    const jobs = [loadLatestMonths(curNode)];
+    const anchorKey = (opts.anchor && (opts.anchor.block || opts.anchor.stamp)) ||
+      (recallAnchor(id, curNode)?.blockId) || '';
+    const mkHit = String(anchorKey).match(/^(\d{4}-\d{2})/);
+    if (mkHit) jobs.push(loadSpecificMonth(curNode, mkHit[1], true));
+    Promise.all(jobs).then(() => {
+      if (seq !== navSeq || Store.ui.selectedId !== id || Store.ui.merged) return;
+      resetMeta();
+      D.renderAll();
+      restoreScrollPosition();
+    }).catch(err => {
+      console.error('[select] 按月加载话题失败', curNode.title, err);
+      toast('读取话题记录失败：' + ((err && err.message) || err));
+    });
+    return;
+  }
+
+  restoreScrollPosition();
 }
 
 /* ============================================================
@@ -278,40 +315,125 @@ function openOwnerPicker(n) {
 }
 
 /* 开屏静默：启动和全局搜索不读取记录；打开话题时才加载。 */
+export function collectSubtreeNodes(n) {
+  if (!n) return [];
+  const list = [n];
+  walk(n, c => list.push(c));
+  return list;
+}
+
+const SILENT_SUBTREE_CONFIRM_THRESHOLD = 5;
+
 function toggleSilent(n) {
   const on = !n.silent;
-  n.silent = on;
-  if (on) {
-    n.entries = [];
-    n._entriesLoaded = false;
-  }
   enqueue(async () => {
     try {
       await updateTopicMeta(n, { silent: on });
-      if (!on && !n._entriesLoaded) {
-        const { loadSilentTopic } = await import('./loader.js');
-        await loadSilentTopic(n);
+      n.silent = on;
+      if (on) {
+        unloadSilentTopic(n);
+      } else if (!n._entriesLoaded && Store.ui.selectedId === n.id) {
+        await loadLatestMonths(n);
       }
-      Store.rebuildIndex();
       resetMeta();
       D.renderAll();
-      toast(on ? '已开启开屏静默' : '已取消开屏静默，记录已加载');
+      toast(on ? '已开启开屏静默' : '已取消开屏静默');
     } catch (e) {
       toast('设置静默失败：' + ((e && e.message) || e));
     }
   });
 }
 
-function buildTopicMenuItems(n) {
-  const senders = povSenders(n);
-  /* 正常情况按 source 判断；老导入/刚导入还没重扫时 source 可能缺失，
-     只要话题里确实有多个发送者，也允许设置主视角。 */
-  const canPov = n.source === 'telegram' || n.source === 'qq' || senders.length >= 2;
+export async function toggleSilentSubtree(n) {
+  if (!n) return;
+  const nodes = collectSubtreeNodes(n);
+  const subCount = nodes.length - 1;
+  const on = !n.silent;
+  const toChange = nodes.filter(x => !!x.silent !== on);
+  if (!toChange.length) {
+    toast(on ? '本话题及子话题已全部静默' : '本话题及子话题均未静默');
+    return;
+  }
+
+  if (subCount > SILENT_SUBTREE_CONFIRM_THRESHOLD) {
+    const ok = await confirmDialog(
+      on ? '批量设为静默' : '批量取消静默',
+      '将「' + n.title + '」及 ' + subCount + ' 个子话题全部' +
+      (on ? '设为开屏静默' : '取消开屏静默') +
+      '（将更新 ' + toChange.length + ' 个话题的配置）？',
+      { okText: on ? '全部静默' : '全部取消', cancelText: '取消' }
+    );
+    if (!ok) return;
+  }
+
+  await enqueue(async report => {
+    let done = 0;
+    let failed = 0;
+    for (const node of toChange) {
+      try {
+        await updateTopicMeta(node, { silent: on });
+        node.silent = on;
+        if (on) unloadSilentTopic(node);
+      } catch (e) {
+        failed++;
+        console.error('[tree] 批量设置静默失败:', node.title, e);
+      }
+      done++;
+      report(done, toChange.length);
+    }
+
+    if (!on) {
+      const cur = Store.node(Store.ui.selectedId);
+      if (cur && !cur.silent && !cur._entriesLoaded && nodes.includes(cur)) {
+        try { await loadLatestMonths(cur); } catch (e) {}
+      }
+    }
+
+    resetMeta();
+    D.renderAll();
+    if (failed) {
+      toast('已更新 ' + (done - failed) + ' 个话题，' + failed + ' 个失败');
+    } else {
+      toast((on ? '已静默「' : '已取消静默「') + n.title + '」及 ' + subCount + ' 个子话题');
+    }
+  });
+}
+
+/* 右键菜单用的早退探测：不需要全表统计发送者次数，命中所需人数立刻返回。 */
+function hasPovCandidates(n) {
+  if (!n || (n.silent && !n._entriesLoaded)) return false;
+  const need = (n.source === 'telegram' || n.source === 'qq') ? 1 : 2;
+  const seen = new Set();
+  for (const e of (n.entries || [])) {
+    const sp = parseSenderPrefix(e && e.text);
+    if (!sp || !sp.name || sp.name === POV_UNKNOWN) continue;
+    seen.add(sp.name);
+    if (seen.size >= need) return true;
+  }
+  return false;
+}
+
+export function buildTopicMenuItems(n) {
+  const canPov = hasPovCandidates(n);
+  const hasSubs = !!(n.children && n.children.length);
+  const silentItem = hasSubs
+    ? {
+        icon: I.muted,
+        label: n.silent ? '取消静默' : '本话题静默',
+        fn: () => toggleSilent(n),
+        split: '含子话题',
+        splitFn: () => toggleSilentSubtree(n),
+      }
+    : {
+        icon: I.muted,
+        label: n.silent ? '取消开屏静默' : '开屏静默',
+        fn: () => toggleSilent(n),
+      };
   return [
     { icon: I.plus, label: '新建子话题', fn: () => startCreate(n.id) },
     { icon: I.pen, label: '重命名', fn: () => { Store.ui.renaming = n.id; renderTree(); } },
-    { icon: I.folder, label: n.silent ? '取消开屏静默' : '开屏静默', fn: () => toggleSilent(n) },
-    ...((canPov && senders.length) ? [{
+    silentItem,
+    ...(canPov ? [{
       icon: I.user,
       label: n.owner ? '主视角：' + n.owner : '设置主视角…',
       fn: () => openOwnerPicker(n),
@@ -336,6 +458,24 @@ function buildTopicMenuItems(n) {
     {
       icon: I.trash, label: '清理未引用的图片',
       fn: async () => {
+        if (n.silent && !n._entriesLoaded) {
+          const loadOk = await confirmDialog(
+            '静默话题尚未加载',
+            '「' + n.title + '」是静默话题，需要先加载全部记录才能判断哪些图片被引用，避免误删全部图片。现在加载并继续吗？',
+            { okText: '加载并继续', cancelText: '取消' }
+          );
+          if (!loadOk) return;
+          try {
+            const { loadSilentTopic } = await import('./loader.js');
+            await loadSilentTopic(n);
+            Store.rebuildIndex();
+            resetMeta();
+            D.renderAll();
+          } catch (e) {
+            toast('加载静默话题失败：' + ((e && e.message) || e));
+            return;
+          }
+        }
         const ok = await confirmDialog(
           '清理未引用的图片',
           '会删除「' + n.title + '」话题文件夹内、没有被任何记录引用到的图片文件。此操作无法撤销。',
@@ -423,6 +563,7 @@ export function startCreate(parentId) {
 
 let dragCtx = null, ghost = null, dropLine = null, dropRow = null, armExpand = null;
 let autoScrollRaf = null, autoScrollDir = 0;
+let dragMoveRaf = null;
 
 function startAutoScroll(dir) {
   if (!dir) return;
@@ -678,18 +819,25 @@ window.addEventListener('pointermove', e => {
   ghost.style.top = (e.clientY - dragCtx.offY - 6) + 'px';
 
   dragCtx.lastX = e.clientX; dragCtx.lastY = e.clientY;
-  const tb = treeBox.getBoundingClientRect();
-  const EDGE = 40;
-  if (e.clientX < tb.left || e.clientX > tb.right) stopAutoScroll();
-  else if (e.clientY < tb.top + EDGE) startAutoScroll(-1);
-  else if (e.clientY > tb.bottom - EDGE) startAutoScroll(1);
-  else stopAutoScroll();
+  if (!dragMoveRaf) {
+    dragMoveRaf = requestAnimationFrame(() => {
+      dragMoveRaf = null;
+      if (!dragCtx || !dragCtx.started || dragCtx.lastX == null) return;
+      const tb = treeBox.getBoundingClientRect();
+      const EDGE = 40;
+      if (dragCtx.lastX < tb.left || dragCtx.lastX > tb.right) stopAutoScroll();
+      else if (dragCtx.lastY < tb.top + EDGE) startAutoScroll(-1);
+      else if (dragCtx.lastY > tb.bottom - EDGE) startAutoScroll(1);
+      else stopAutoScroll();
 
-  hitTest(e.clientX, e.clientY);
+      hitTest(dragCtx.lastX, dragCtx.lastY);
+    });
+  }
 });
 
 function endDrag(e) {
   clearTimeout(dragHoldTimer);
+  if (dragMoveRaf) { cancelAnimationFrame(dragMoveRaf); dragMoveRaf = null; }
   if (!dragCtx) return;
   const d = dragCtx;
   clearDropFx();
@@ -775,8 +923,10 @@ treeBox.addEventListener('click', e => {
   if (goBtn) {
     const targetId = goBtn.dataset.goto;
     const entryId = goBtn.getAttribute('data-goto-entry');
-    select(targetId);
-    if (entryId) { Store.ui.flashEntry = entryId; renderEntries(); }
+    const same = targetId === Store.ui.selectedId && !Store.ui.merged;
+    if (entryId) Store.ui.flashEntry = entryId;
+    select(targetId, { noScrollRestore: !!entryId });
+    if (same && entryId) renderEntries();
     return;
   }
   const row = e.target.closest('.node-row');

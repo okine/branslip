@@ -42,12 +42,10 @@ function messagesToIR(messages, stats) {
   /* Claude 的导出有时会缺 assistant 消息，导致 human 的 parent UUID
      在文件里找不到。以前这种节点会变成多个 root，被拆成多个子话题。
      这里按时间顺序把“父节点缺失”的消息接到上一条存在消息上，保持线性。 */
-  const sorted = list.slice().sort((a, b) => {
-    const d = parseTs(a.created_at) - parseTs(b.created_at);
-    return d || list.indexOf(a) - list.indexOf(b);
-  });
+  const indexed = list.map((m, idx) => ({ m, ts: parseTs(m.created_at), idx }));
+  indexed.sort((a, b) => (a.ts - b.ts) || (a.idx - b.idx));
   let prev = null;
-  return sorted.map(m => {
+  return indexed.map(({ m, ts }) => {
     let pid = (m.parent_message_uuid && m.parent_message_uuid !== ROOT_UUID)
       ? m.parent_message_uuid : null;
     if (pid && !ids.has(pid)) {
@@ -55,7 +53,7 @@ function messagesToIR(messages, stats) {
       pid = prev ? prev.uuid : null;
     }
     prev = m;
-    return makeMessage(m.uuid, parseTs(m.created_at), {
+    return makeMessage(m.uuid, ts, {
       parentId: pid,
       raw: m,
     });
@@ -181,20 +179,27 @@ function pickTitle(conv, tree) {
   return 'Claude 对话';
 }
 
-function firstHumanText(node) {
-  const sorted = [...node.children].sort((a, b) => a.at - b.at);
-  for (const c of sorted) {
-    if (c.message && c.message.sender === 'human') {
-      const content = c.message.content;
+function firstHumanText(root) {
+  /* 迭代遍历并同时检查当前节点（单根对话的根本身就是首条 human 消息） */
+  const stack = [root];
+  while (stack.length) {
+    const node = stack.pop();
+    if (!node) continue;
+    if (node.message && node.message.sender === 'human') {
+      const content = node.message.content;
+      if (typeof content === 'string' && content.trim()) return content;
       if (Array.isArray(content)) {
         const text = content
           .filter(x => x && x.type === 'text' && typeof x.text === 'string')
           .map(x => x.text).join('\n\n');
         if (text.trim()) return text;
       }
+      if (typeof node.message.text === 'string' && node.message.text.trim()) {
+        return node.message.text;
+      }
     }
-    const r = firstHumanText(c);
-    if (r) return r;
+    const sorted = [...(node.children || [])].sort((a, b) => a.at - b.at);
+    for (let i = sorted.length - 1; i >= 0; i--) stack.push(sorted[i]);
   }
   return '';
 }
@@ -216,7 +221,11 @@ export function parseClaudeExport(jsonText, stats) {
     }
 
     for (const m of messages) {
-      const c = m && m.content;
+      if (!m || typeof m !== 'object') {
+        stats.skippedEmptyMessages = (stats.skippedEmptyMessages || 0) + 1;
+        continue;
+      }
+      const c = m.content;
       const hasContent = (typeof c === 'string' && c.trim()) ||
         (Array.isArray(c) && c.length) ||
         (typeof m.text === 'string' && m.text.trim());

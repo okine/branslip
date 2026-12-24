@@ -98,7 +98,8 @@ function mappingToIR(mapping) {
       parentOf.set(self, pid);
       addChild(pid, self);
     }
-    for (const cid of ((raw && raw.children) || [])) {
+    const rawKids = Array.isArray(raw && raw.children) ? raw.children : [];
+    for (const cid of rawKids) {
       const child = String(cid);
       parentOf.set(child, self);
       addChild(self, child);
@@ -111,7 +112,8 @@ function mappingToIR(mapping) {
     const msg = (raw && raw.message) || null;
     const at = parseMs(msg && msg.inserted_at);
     const kids = new Set();
-    for (const cid of ((raw && raw.children) || [])) kids.add(String(cid));
+    const rawKids = Array.isArray(raw && raw.children) ? raw.children : [];
+    for (const cid of rawKids) kids.add(String(cid));
     for (const cid of (childOf.get(self) || [])) kids.add(cid);
     /* 父指针指向自己会成环，直接忽略 */
     const parentId = parentOf.get(self) === self ? null : (parentOf.get(self) || null);
@@ -176,7 +178,12 @@ function deepSeekFiles(ff) {
 function deepSeekFileTarget(file) {
   const raw = file && file.raw || {};
   const name = String((file && file.name) || raw.file_name || 'file');
-  const base = name.replace(/[\\/:*?"<>|]/g, '_').replace(/\s+/g, ' ').trim().slice(0, 90) || 'file';
+  /* 去掉空格和 ()[]，避免生成的 ![](attachments/...) 被 Markdown 图片正则截断 */
+  const base = name
+    .replace(/[\\/:*?"<>|\s()\[\]]+/g, '_')
+    .replace(/_+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 90) || 'file';
   const id = String(raw.id || raw.file_id || '').replace(/[^A-Za-z0-9_-]/g, '');
   return 'deepseek_' + (id || 'file') + '_' + base;
 }
@@ -265,7 +272,7 @@ export function extractDeepSeekContent(msg) {
   const role = String(msg.role || '').toUpperCase();
   const hasRequest = reqTexts.length > 0 || frags.some(x => String((x && x.type) || '').toUpperCase() === 'REQUEST');
   const fileText = item => item.image
-    ? '![' + item.name + '](attachments/' + item.target + ')'
+    ? '![' + String(item.name || '').replace(/[\[\]]/g, '') + '](attachments/' + item.target + ')'
     : '📎 ' + item.name;
   for (const item of fileItems) {
     if (role === 'USER' || (!role && hasRequest)) {

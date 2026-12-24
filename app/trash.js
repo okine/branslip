@@ -12,17 +12,20 @@
  */
 
 import { Storage } from './storage.js';
+import { PLATFORM } from './platform.js';
 import { esc, uid } from './utils.js';
 import { I } from './icons.js';
 import { Store } from './store.js';
 import { Mutate } from './mutate.js';
-import { parseStamp } from './format.js';
+import { parseStamp, stampForWrite, monthKey } from './format.js';
 import {
   readTrash, writeTrash, readTrashDirs,
   dirOf, uniqueName, moveDir, writeOrder,
   persistMonthOf, writePins,getTrashDir,
 } from './io.js';
-import { scanDir } from './loader.js';
+import { scanDir, loadSilentTopic, loadSpecificMonth, ensureTopicMetaLoaded } from './loader.js';
+import { clearMDCache } from './md.js';
+import { addGlobalMetaFor, resetMeta } from './meta-row.js';
 import { enqueue } from './writer.js';
 import { toast, confirmDialog, openFullPage } from './ui.js';
 import { openMovePicker } from './ui-topicPicker.js';
@@ -279,12 +282,16 @@ export async function openTrashPage() {
           const finalName = await uniqueName(pdir, meta.originalName || name);
           const restored = await moveDir(src, pdir, finalName);
           try { await Storage.removeEntry(restored, '_回收信息.json'); } catch (e) {}
-          try { await Storage.removeEntry(td, name, { recursive: true }); } catch (e) {}
+          if (!PLATFORM.isTauri) {
+            try { await Storage.removeEntry(td, name, { recursive: true }); } catch (e) {}
+          }
 
-          const fresh = await scanDir(restored, finalName);
+          const fresh = await scanDir(restored, finalName, { lazy: true });
           freshTitle = fresh.title;
           pnode.children.push(fresh);
           Store.rebuildIndex();
+          clearMDCache();
+          resetMeta();
           await writeOrder(pnode);
         });
         if (!r.ok) {
@@ -355,10 +362,39 @@ export async function doTrashRestore(item, topicId) {
   if (!node) return false;
   if (!item) return false;
 
+  if (node.silent && !node._entriesLoaded) {
+    const loadOk = await confirmDialog(
+      '静默话题尚未加载',
+      '「' + node.title + '」是静默话题，恢复记录前需要先加载记录，避免覆盖已有内容。现在加载并继续恢复吗？',
+      { okText: '加载并恢复', cancelText: '取消' }
+    );
+    if (!loadOk) return false;
+    try {
+      await loadSilentTopic(node);
+      resetMeta();
+    } catch (err) {
+      toast('加载静默话题失败：' + ((err && err.message) || err));
+      return false;
+    }
+  }
+
   let ts = (typeof item.originalMs === 'number')
     ? item.originalMs
     : parseStamp(item.originalStamp);
   if (!Number.isFinite(ts)) { toast('时间戳异常，无法恢复'); return false; }
+
+  /* 守卫 1：目标月份若尚未读进内存，先按需加载该月（含相邻月防跨时区边界），防止覆写历史记录 */
+  if (node._dir) {
+    await ensureTopicMetaLoaded(node);
+    if (node._allLoaded === false) {
+      const mkHint = (typeof item.writeStamp === 'string' && /^\d{4}-\d{2}/.test(item.writeStamp))
+        ? item.writeStamp.slice(0, 7)
+        : monthKey(ts);
+      if (mkHint) {
+        try { await loadSpecificMonth(node, mkHint, true); } catch (e) {}
+      }
+    }
+  }
 
   const r = Store.insertSorted(node, {
     id: uid(), text: item.text, createdAt: ts,
@@ -366,12 +402,12 @@ export async function doTrashRestore(item, topicId) {
   });
   const e = r.entry;
 
-  /* ★ 把冻结的时间串带回来：createdAt 不变、_writeStamp 也不变，
-     这样 entryBlockId 还是原来那个，所有 [[~tid#^bid]] 引用继续有效。
-     Mutate.insertSorted 只认自己的字段，所以这里补一步并重建 blockIndex。 */
+  /* ★ 把冻结的时间串带回来：未发生同毫秒顺延时原样保留 _writeStamp，
+     这样 entryBlockId 还是原来那个，所有 [[~tid#^bid]] 引用继续有效；
+     若发生同毫秒顺延，则按顺延后的 createdAt 重新冻结，避免磁盘与内存错位。 */
   if (item.writeStamp) {
     const oldBid = Mutate.entryBlockId(e);
-    e._writeStamp = item.writeStamp;
+    e._writeStamp = (e.createdAt === ts) ? item.writeStamp : stampForWrite(e);
     Store.reindexEntry(e, node, oldBid);
   }
 
@@ -381,7 +417,7 @@ export async function doTrashRestore(item, topicId) {
 
   const wr = await enqueue(async () => {
     if (item.pinned) await writePins(node);
-    await persistMonthOf(node, e.createdAt);
+    await persistMonthOf(node, e);
 
     /* 从回收站里删掉这条 —— 用和 draw() 同一套 key（id 优先，退回 deletedAt） */
     const k0 = item.id || item.deletedAt || '';
@@ -401,6 +437,8 @@ export async function doTrashRestore(item, topicId) {
     return false;
   }
 
+  addGlobalMetaFor(e);
+  clearMDCache();
   if (Store.ui.selectedId === node.id) { renderEntries(); updateTopCount(); }
   renderPins();
   toast('已恢复到「' + node.title + '」');

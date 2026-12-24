@@ -14,7 +14,8 @@
 
 import { $, esc } from './utils.js';
 import { Store } from './store.js';
-import { I } from './icons.js'; 
+import { I } from './icons.js';
+import { PLATFORM } from './platform.js';
 let _pendingResolve = null;
 /* ---------- Toast ---------- */
 
@@ -315,7 +316,9 @@ export function promptInput(title, opts) {
     };
     md.querySelector('[data-ok]').addEventListener('click', ok);
     input.addEventListener('keydown', e => {
-      if (e.key === 'Enter') { e.preventDefault(); ok(); }
+      if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) {
+        e.preventDefault(); ok();
+      }
     });
   });
 }
@@ -325,6 +328,39 @@ let _permPromptOpen = false;
 export function promptPermissionRecovery() {
   if (_permPromptOpen) return;
   _permPromptOpen = true;
+
+  const canWebReauth = !PLATFORM.isTauri &&
+    Store.dir && typeof Store.dir.requestPermission === 'function';
+
+  if (!canWebReauth) {
+    const canAndroidSettings = PLATFORM.isAndroid &&
+      typeof window !== 'undefined' &&
+      window.ShizhijianAndroid &&
+      typeof window.ShizhijianAndroid.requestAllFilesAccess === 'function';
+    const desc = PLATFORM.isAndroid
+      ? '无法写入当前存储目录。请前往系统设置确认已授予「所有文件访问」权限，或在「更多 → 存储文件夹」重新选择目录。'
+      : '无法写入当前存储文件夹（可能被其他程序占用、位置只读或权限不足）。请检查目录权限后重试，或在「更多 → 存储文件夹」重新选择目录。';
+    const md = openModal(
+      '<h3>需要文件夹写入权限</h3>' +
+      '<p class="sub">' + desc + '</p>' +
+      '<div class="modal-btns">' +
+        (canAndroidSettings
+          ? '<button class="m-btn ghost" data-close>稍后</button>' +
+            '<button class="m-btn" data-settings style="background:var(--accent);color:#F5F1E4">前往系统设置</button>'
+          : '<button class="m-btn" data-close style="background:var(--accent);color:#F5F1E4">知道了</button>') +
+      '</div>',
+      () => { _permPromptOpen = false; }
+    );
+    md.querySelector('[data-close]').addEventListener('click', closeModal);
+    const setBtn = md.querySelector('[data-settings]');
+    if (setBtn) {
+      setBtn.addEventListener('click', () => {
+        try { window.ShizhijianAndroid.requestAllFilesAccess(); } catch (e) {}
+        closeModal();
+      });
+    }
+    return;
+  }
 
   // ★ onClose 在所有关闭路径（含 Escape）都被调用
   const md = openModal(

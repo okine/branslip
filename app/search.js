@@ -21,15 +21,17 @@
  *   focusSearch()
  *   parseQuery(text)      纯函数，供测试
  *   highlightText(text,q) 纯函数，供测试
+ *   describeTopicScope(n) 纯函数，供测试
  */
 
 import { esc, badgeHTML } from './utils.js';
 import { I } from './icons.js';
 import { Store } from './store.js';
 import { Mutate } from './mutate.js';
-import { pathTitles } from './tree-utils.js';
-import { fmtDay } from './format.js';
+import { pathTitles, walk } from './tree-utils.js';
+import { fmtDay, MONTH_RE } from './format.js';
 import { hasImage } from './md.js';
+import { readSilentTopicFile, ensureTopicMetaLoaded } from './loader.js';
 
 const TAG_RE = /(^|[\s(（])#([^\s#，。；;,.!?！？、）)]+)/g;
 
@@ -47,6 +49,10 @@ const state = {
   generation: 0,
   panelOpen: false,
   scope: 'all',   /* 'all' | 'topic' */
+  scopeInfo: null,
+  scanning: false,
+  scanDone: 0,
+  scanTotal: 0,
 };
 
 let els = null;
@@ -215,11 +221,22 @@ function lowerOfEntry(e) {
 }
 
 
-/* ---------- 倒排索引（有界，超出后回退全扫） ----------
+export function clearSearchCaches() {
+  state.docs = null;
+  state.docsRev = -1;
+  state.topics = [];
+  state.entries = [];
+  state.flat = [];
+  lowerCache.clear();
+  searchIndex = null;
+}
+
+/* ---------- 倒排索引（有界 + 主线程时长预算，超出后回退全扫） ----------
    2-gram 索引：中文两字词、英文子串都能命中。
    索引只用于验证候选，最终仍走 matchEntry，语义与全扫一致。 */
 const SEARCH_INDEX_MAX_ENTRIES = 160000;
-const SEARCH_INDEX_MAX_POSTINGS = 8000000;
+const SEARCH_INDEX_MAX_POSTINGS = 4000000;
+const SEARCH_INDEX_BUDGET_MS = 120;
 
 function buildSearchIndex(docs) {
   let total = 0;
@@ -228,6 +245,8 @@ function buildSearchIndex(docs) {
     return { rev: docs.rev, usable: false };
   }
 
+  const nowMs = () => (typeof performance !== 'undefined' ? performance.now() : Date.now());
+  const t0 = nowMs();
   const records = [];
   const grams = new Map();
   let postings = 0;
@@ -235,8 +254,12 @@ function buildSearchIndex(docs) {
   for (const n of docs.nodes) {
     for (const e of n.node.entries) {
       const recIdx = records.length;
+      if ((recIdx & 255) === 0 && (nowMs() - t0) > SEARCH_INDEX_BUDGET_MS) {
+        return { rev: docs.rev, usable: false };
+      }
       records.push({ n, e });
-      const low = lowerOfEntry(e);
+      /* 直接转小写，避免建索引时把 5000 条 lowerCache 全部冲刷失效 */
+      const low = String((e && e.text) || '').toLowerCase();
       const seen = new Set();
       for (let i = 0; i + 1 < low.length; i++) {
         const g = low.slice(i, i + 2);
@@ -326,7 +349,101 @@ function isSystemText(text) {
   return /^:::(?:system|pin)\b/.test(String(text || ''));
 }
 
-function matchEntry(n, e, q) {
+/* ---------- 话题子树范围统计 ---------- */
+
+function hasUnloadedFiles(node) {
+  if (!node || !Array.isArray(node._entryFiles) || !node._entryFiles.length) return false;
+  if (node._allLoaded) return false;
+  const loaded = node._loadedFiles instanceof Set ? node._loadedFiles : null;
+  if (!loaded || !loaded.size) return true;
+  return node._entryFiles.some(f => !loaded.has(f));
+}
+
+function unloadedFilesOf(node) {
+  if (!hasUnloadedFiles(node)) return [];
+  const loaded = node._loadedFiles instanceof Set ? node._loadedFiles : null;
+  return loaded && loaded.size
+    ? node._entryFiles.filter(f => !loaded.has(f))
+    : node._entryFiles.slice();
+}
+
+/** 统计当前话题及其所有子话题的范围信息（含未加载与显式静默统计）。 */
+export function describeTopicScope(scopeNode) {
+  if (!scopeNode) {
+    return {
+      scopeNode: null,
+      nodes: [],
+      scopeIds: new Set(),
+      subCount: 0,
+      unloadedSelf: false,
+      unloadedSubCount: 0,
+      unloadedCount: 0,
+      unloadedFileCount: 0,
+      silentUnloadedSelf: false,
+      silentUnloadedSubCount: 0,
+      silentUnloadedCount: 0,
+    };
+  }
+  const nodes = [scopeNode];
+  walk(scopeNode, c => nodes.push(c));
+  const scopeIds = new Set(nodes.map(n => n.id));
+  let unloadedSelf = false;
+  let unloadedSubCount = 0;
+  let unloadedFileCount = 0;
+  let silentUnloadedSelf = false;
+  let silentUnloadedSubCount = 0;
+
+  for (const n of nodes) {
+    const isSelf = n === scopeNode;
+    if (n.silent && !n._entriesLoaded) {
+      if (isSelf) silentUnloadedSelf = true;
+      else silentUnloadedSubCount++;
+      continue;
+    }
+    if (!n.silent && hasUnloadedFiles(n)) {
+      unloadedFileCount += unloadedFilesOf(n).length;
+      if (isSelf) unloadedSelf = true;
+      else unloadedSubCount++;
+    }
+  }
+
+  return {
+    scopeNode,
+    nodes,
+    scopeIds,
+    subCount: nodes.length - 1,
+    unloadedSelf,
+    unloadedSubCount,
+    unloadedCount: (unloadedSelf ? 1 : 0) + unloadedSubCount,
+    unloadedFileCount,
+    silentUnloadedSelf,
+    silentUnloadedSubCount,
+    silentUnloadedCount: (silentUnloadedSelf ? 1 : 0) + silentUnloadedSubCount,
+  };
+}
+
+function monthFileOutOfRange(fileName, q) {
+  if (q.after == null && q.before == null) return false;
+  const m = MONTH_RE.exec(String(fileName || ''));
+  if (!m) return false;
+  const [year, month] = m[1].split('-').map(Number);
+  const start = new Date(year, month - 1, 1).getTime();
+  const end = new Date(year, month, 1).getTime() - 1;
+  /* 留 1 天缓冲兜底跨时区边界 */
+  if (q.after != null && end + 864e5 < q.after) return true;
+  if (q.before != null && start - 864e5 > q.before) return true;
+  return false;
+}
+
+function sortEntryHits(entries) {
+  /* 记录结果按时间倒序（最新在前），不再按相关度打乱时间感。 */
+  entries.sort((a, b) => {
+    const d = b.doc.e.createdAt - a.doc.e.createdAt;
+    return d || String(b.doc.e.id).localeCompare(String(a.doc.e.id));
+  });
+}
+
+function matchEntry(n, e, q, ephemeral = false) {
   /* 先用便宜的过滤把大部分记录排除，最后才建结果对象 */
   if (q.topic && !n.titleLower.includes(q.topic)) return null;
   if (q.after != null && e.createdAt < q.after) return null;
@@ -343,7 +460,7 @@ function matchEntry(n, e, q) {
 
   const needText = q.terms.length > 0 || q.phrases.length > 0 || q.exclude.length > 0;
   if (needText) {
-    const low = lowerOfEntry(e);
+    const low = ephemeral ? String((e && e.text) || '').toLowerCase() : lowerOfEntry(e);
     if (!textMatches(low, q)) return null;
     for (const x of q.exclude) if (n.titleLower.includes(x)) return null;
   }
@@ -355,16 +472,21 @@ function matchEntry(n, e, q) {
   };
 }
 
-function runQuery() {
+function entryDedupeKey(nodeId, e) {
+  return nodeId + '\u0000' + e.createdAt + '\u0000' + (e.text || '');
+}
+
+function runQuery(scopeInfo) {
   const q = state.parsed;
   const docs = getDocs();
   const topics = [];
   const entries = [];
-  const scopeNode = state.scope === 'topic' ? Store.node(Store.ui.selectedId) : null;
+  const scopeNode = scopeInfo ? scopeInfo.scopeNode : null;
+  const scopeIds = scopeInfo ? scopeInfo.scopeIds : null;
 
-  if (hasTextQuery(q) && !q.pinned && !q.hasImage && !q.tags.length && !q.after && !q.before) {
+  if (hasTextQuery(q) && !q.pinned && !q.system && !q.hasImage && !q.tags.length && !q.after && !q.before) {
     for (const n of docs.nodes) {
-      if (scopeNode && n.node !== scopeNode) continue;
+      if (scopeIds && !scopeIds.has(n.node.id)) continue;
       if (!textMatches(n.titleLower, q)) continue;
       if (q.topic && !n.titleLower.includes(q.topic)) continue;
       const score = scoreTopic(n.titleLower, q);
@@ -372,9 +494,9 @@ function runQuery() {
     }
   }
 
-  const needText = q.terms.length > 0 || q.phrases.length > 0 || q.exclude.length > 0;
   const positive = [...q.phrases, ...q.terms];
-  const canIndex = positive.length > 0 && positive.every(t => t.length >= 2);
+  /* 限定话题子树搜索时不建全库倒排，直接扫该子树即可 */
+  const canIndex = !scopeNode && positive.length > 0 && positive.every(t => t.length >= 2);
   const index = canIndex ? getSearchIndex(docs) : null;
   const candidateIdx = index && index.usable ? indexCandidates(index, q) : null;
 
@@ -383,33 +505,133 @@ function runQuery() {
       const rec = index.records[ri];
       if (!rec) continue;
       const n = rec.n;
-      if (scopeNode && n.node !== scopeNode) continue;
       const d = matchEntry(n, rec.e, q);
-      if (d) entries.push({ doc: d, score: scoreEntry(d, q) });
+      if (d) entries.push({ doc: d });
     }
   } else {
     for (const n of docs.nodes) {
-      if (scopeNode && n.node !== scopeNode) continue;
+      if (scopeIds && !scopeIds.has(n.node.id)) continue;
       if (q.topic && !n.titleLower.includes(q.topic)) continue;
       for (const e of n.node.entries) {
         const d = matchEntry(n, e, q);
-        if (d) entries.push({ doc: d, score: scoreEntry(d, q) });
+        if (d) entries.push({ doc: d });
       }
     }
   }
 
   topics.sort((a, b) => b.score - a.score);
-  /* 记录结果按时间倒序（最新在前），不再按相关度打乱时间感。 */
-  entries.sort((a, b) => {
-    const d = b.doc.e.createdAt - a.doc.e.createdAt;
-    return d || String(b.doc.e.id).localeCompare(String(a.doc.e.id));
-  });
+  sortEntryHits(entries);
 
   state.topics = topics;
   state.entries = entries;
   state.shownTopics = 50;
   state.shownEntries = 100;
   state.selected = -1;
+  return docs;
+}
+
+/**
+ * 流式扫描当前话题子树中「非显式静默且尚未加载到内存」的月份文件。
+ * 读完单文件即释放临时条目，不驻留 Store 内存，并支持新查询随时打断。
+ */
+export async function scanUnloadedSubtree(scopeNode, q, opts) {
+  opts = opts || {};
+  const scopeInfo = opts.scopeInfo || describeTopicScope(scopeNode);
+  if (!scopeInfo.scopeNode || !scopeInfo.unloadedCount) return [];
+
+  const docById = opts.docById || null;
+  const seenKeys = opts.seenKeys || new Set();
+  const isStale = opts.isStale || (() => false);
+  const onBatch = opts.onBatch || null;
+
+  const needText = q.terms.length > 0 || q.phrases.length > 0 || q.exclude.length > 0;
+  const jobs = [];
+  for (const node of scopeInfo.nodes) {
+    if (node.silent || !node._dir || !hasUnloadedFiles(node)) continue;
+    const doc = (docById && docById.get(node.id)) || {
+      node,
+      title: node.title,
+      titleLower: String(node.title || '').toLowerCase(),
+      path: pathTitles(node),
+    };
+    if (q.topic && !doc.titleLower.includes(q.topic)) continue;
+    if (needText && q.exclude.some(x => doc.titleLower.includes(x))) continue;
+
+    const files = unloadedFilesOf(node).filter(fn => !monthFileOutOfRange(fn, q));
+    if (!files.length) continue;
+    jobs.push({ node, doc, files });
+  }
+
+  const totalFiles = jobs.reduce((acc, j) => acc + j.files.length, 0);
+  if (!totalFiles) return [];
+
+  const collected = [];
+  let doneFiles = 0;
+  let dirty = false;
+  let lastPaint = Date.now();
+
+  if (onBatch) onBatch({ done: 0, total: totalFiles, added: [], finished: false });
+
+  for (const job of jobs) {
+    if (isStale()) return collected;
+    if (q.pinned) {
+      try { await ensureTopicMetaLoaded(job.node); } catch (e) {}
+      if (isStale()) return collected;
+      if (!job.node.pinned || !job.node.pinned.length) {
+        doneFiles += job.files.length;
+        if (onBatch) onBatch({ done: doneFiles, total: totalFiles, added: [], finished: false });
+        continue;
+      }
+    }
+
+    /* 从新月份往旧月份扫，最新命中更早浮出 */
+    for (let i = job.files.length - 1; i >= 0; i--) {
+      if (isStale()) return collected;
+      const fn = job.files[i];
+      let parsed = [];
+      try {
+        parsed = await readSilentTopicFile(job.node, fn);
+      } catch (e) {
+        console.warn('[search] 扫描未加载月份失败:', job.node.title, fn, e);
+      }
+      if (isStale()) return collected;
+
+      const batchHits = [];
+      for (const e of parsed) {
+        const d = matchEntry(job.doc, e, q, true);
+        if (!d) continue;
+        const k = entryDedupeKey(job.node.id, e);
+        if (seenKeys.has(k)) continue;
+        seenKeys.add(k);
+        d.fromDisk = true;
+        d.fileName = fn;
+        const hit = { doc: d };
+        collected.push(hit);
+        batchHits.push(hit);
+      }
+      doneFiles++;
+      if (batchHits.length) dirty = true;
+
+      const now = Date.now();
+      if (onBatch && (dirty && (now - lastPaint >= 120 || doneFiles === totalFiles) || (doneFiles % 8 === 0))) {
+        onBatch({ done: doneFiles, total: totalFiles, added: batchHits, finished: false });
+        dirty = false;
+        lastPaint = now;
+      } else if (batchHits.length && onBatch) {
+        /* 确保每一批新增结果都交给调用方合并，不漏掉 */
+        onBatch({ done: doneFiles, total: totalFiles, added: batchHits, finished: false, silentRender: true });
+      }
+
+      if (doneFiles % 4 === 0 && doneFiles < totalFiles) {
+        await new Promise(r => setTimeout(r, 0));
+      }
+    }
+  }
+
+  if (!isStale() && onBatch) {
+    onBatch({ done: doneFiles, total: totalFiles, added: [], finished: true });
+  }
+  return collected;
 }
 
 /* ---------- 高亮 ---------- */
@@ -473,14 +695,49 @@ function showPanel(show) {
 }
 
 function scopeTabsHTML() {
-  const hasTopic = !!Store.node(Store.ui.selectedId);
+  const cur = Store.node(Store.ui.selectedId);
+  const hasTopic = !!cur;
+  const hasSubs = !!(cur && cur.children && cur.children.length);
   return '<div class="search-scope">' +
     '<button type="button" data-search-scope="topic"' +
       (state.scope === 'topic' ? ' class="on"' : '') +
-      (hasTopic ? '' : ' disabled') + '>当前话题</button>' +
+      (hasTopic ? '' : ' disabled') + '>' + (hasSubs ? '当前及子话题' : '当前话题') + '</button>' +
     '<button type="button" data-search-scope="all"' +
       (state.scope === 'all' ? ' class="on"' : '') + '>全部话题</button>' +
-  '</div>';
+  '</div>' + scopeHintHTML();
+}
+
+function scopeHintHTML() {
+  if (state.scope !== 'topic') return '';
+  const info = state.scopeInfo || describeTopicScope(Store.node(Store.ui.selectedId));
+  if (!info || !info.scopeNode) return '';
+
+  const parts = [];
+  parts.push(info.subCount > 0
+    ? '当前「' + esc(info.scopeNode.title) + '」及 ' + info.subCount + ' 个子话题'
+    : '当前「' + esc(info.scopeNode.title) + '」');
+
+  if (info.unloadedSubCount > 0 && info.unloadedSelf) {
+    parts.push('当前及 ' + info.unloadedSubCount + ' 个子话题未完全加载（已纳入搜索）');
+  } else if (info.unloadedSubCount > 0) {
+    parts.push('含 ' + info.unloadedSubCount + ' 个未加载子话题（已纳入搜索）');
+  } else if (info.unloadedSelf) {
+    parts.push('含未加载历史月份（已纳入搜索）');
+  }
+
+  if (info.silentUnloadedSelf && info.silentUnloadedSubCount > 0) {
+    parts.push('已跳过当前及 ' + info.silentUnloadedSubCount + ' 个静默子话题');
+  } else if (info.silentUnloadedSubCount > 0) {
+    parts.push('已跳过 ' + info.silentUnloadedSubCount + ' 个静默子话题');
+  } else if (info.silentUnloadedSelf) {
+    parts.push('当前话题为静默未加载（已跳过）');
+  }
+
+  if (state.scanning && state.scanTotal > 0) {
+    parts.push('<span class="search-scan-progress">扫描磁盘 ' + state.scanDone + '/' + state.scanTotal + '…</span>');
+  }
+
+  return '<div class="search-scope-hint">' + parts.join(' · ') + '</div>';
 }
 
 function renderLoading() {
@@ -538,7 +795,11 @@ function renderResults() {
   }
 
   if (!state.topics.length && !state.entries.length) {
-    h += '<div class="hint">没有找到与「' + esc(state.query) + '」相关的内容</div>';
+    h += '<div class="hint">' +
+      (state.scanning
+        ? '正在扫描未加载月份中的记录…'
+        : '没有找到与「' + esc(state.query) + '」相关的内容') +
+      '</div>';
   }
   els.panel.innerHTML = h;
   updateSelection();
@@ -553,13 +814,59 @@ function updateSelection() {
   }
 }
 
-function render() {
+function executeQuery(gen) {
   if (!state.parsed || !hasQuery(state.parsed)) {
     clearSearch();
     return;
   }
-  runQuery();
+  const scopeNode = state.scope === 'topic' ? Store.node(Store.ui.selectedId) : null;
+  const scopeInfo = scopeNode ? describeTopicScope(scopeNode) : null;
+  state.scopeInfo = scopeInfo;
+  state.scanning = false;
+  state.scanDone = 0;
+  state.scanTotal = 0;
+
+  const docs = runQuery(scopeInfo);
+  const needDiskScan = !!(scopeInfo && scopeInfo.unloadedCount > 0);
+  if (needDiskScan) {
+    state.scanning = true;
+    state.scanTotal = scopeInfo.unloadedFileCount;
+  }
   renderResults();
+
+  if (!needDiskScan) return;
+
+  const docById = new Map(docs.nodes.map(d => [d.node.id, d]));
+  const seenKeys = new Set(state.entries.map(r => entryDedupeKey(r.doc.node.id, r.doc.e)));
+
+  scanUnloadedSubtree(scopeNode, state.parsed, {
+    scopeInfo,
+    docById,
+    seenKeys,
+    isStale: () => gen !== state.generation,
+    onBatch: ({ done, total, added, finished, silentRender }) => {
+      if (gen !== state.generation) return;
+      state.scanDone = done;
+      state.scanTotal = total;
+      if (added && added.length) {
+        state.entries.push(...added);
+        sortEntryHits(state.entries);
+      }
+      if (finished) state.scanning = false;
+      if (!silentRender || finished) renderResults();
+    },
+  }).then(() => {
+    if (gen !== state.generation) return;
+    if (state.scanning) {
+      state.scanning = false;
+      renderResults();
+    }
+  }).catch(err => {
+    console.warn('[search] 磁盘扫描异常:', err);
+    if (gen !== state.generation) return;
+    state.scanning = false;
+    renderResults();
+  });
 }
 
 /* ---------- 对外动作 ---------- */
@@ -574,6 +881,10 @@ export function runSearch() {
 
   state.query = text;
   state.parsed = parseQuery(text);
+  state.scopeInfo = state.scope === 'topic' ? describeTopicScope(Store.node(Store.ui.selectedId)) : null;
+  state.scanning = false;
+  state.scanDone = 0;
+  state.scanTotal = 0;
   if (!hasQuery(state.parsed)) { clearSearch(); return; }
 
   showPanel(true);
@@ -582,7 +893,7 @@ export function runSearch() {
   /* 让"搜索中…"先画出来，再开始扫描 */
   requestAnimationFrame(() => {
     if (gen !== state.generation) return;
-    render();
+    executeQuery(gen);
   });
 }
 
@@ -594,6 +905,10 @@ export function clearSearch() {
   state.entries = [];
   state.flat = [];
   state.selected = -1;
+  state.scopeInfo = null;
+  state.scanning = false;
+  state.scanDone = 0;
+  state.scanTotal = 0;
   if (els?.input) els.input.value = '';
   if (els?.panel) els.panel.innerHTML = '';
   showPanel(false);
@@ -606,12 +921,19 @@ export function setQuery(text) {
   runSearch();
 }
 
-/** 从话题详情旁的搜索按钮进入：限定当前话题。 */
+/** 从话题详情旁的搜索按钮进入：限定当前话题及子话题。 */
 export function searchInTopic() {
   state.scope = 'topic';
   const n = Store.node(Store.ui.selectedId);
   if (els?.input) {
-    els.input.placeholder = n ? ('搜索「' + n.title + '」…') : '先选择一个话题';
+    if (n) {
+      const info = describeTopicScope(n);
+      els.input.placeholder = info.subCount > 0
+        ? ('搜索「' + n.title + '」及 ' + info.subCount + ' 个子话题…')
+        : ('搜索「' + n.title + '」…');
+    } else {
+      els.input.placeholder = '先选择一个话题';
+    }
     els.input.focus();
   }
   if (String(els?.input?.value || '').trim()) runSearch();
@@ -627,7 +949,13 @@ function openFlat(index) {
   if (item.type === 'topic') {
     callbacks?.onOpenTopic?.(item.doc.node.id);
   } else {
-    callbacks?.onOpenEntry?.(item.doc.node.id, item.doc.e.id);
+    callbacks?.onOpenEntry?.(item.doc.node.id, item.doc.e.id, {
+      stamp: item.doc.e._writeStamp || '',
+      createdAt: item.doc.e.createdAt,
+      text: item.doc.e.text,
+      fileName: item.doc.fileName || '',
+      fromDisk: !!item.doc.fromDisk,
+    });
   }
 }
 
@@ -688,8 +1016,8 @@ export function initSearch(opts) {
         if (state.scope === next) return;
         state.scope = next;
         if (state.parsed && hasQuery(state.parsed)) {
-          runQuery();
-          renderResults();
+          const gen = ++state.generation;
+          executeQuery(gen);
         }
         return;
       }

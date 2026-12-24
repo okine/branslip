@@ -137,14 +137,18 @@ export function buildMessageTree(messages) {
         _depth: 1,
       };
 
-  /* 检测不可达节点（成环 / 孤岛），挂到虚拟根兜底。
-     正常数据不会触发；异常数据也能走完全流程而不是挂死。 */
+  /* 迭代可达性检测：把不可达节点（成环 / 孤岛）挂到虚拟根兜底，
+     再做一次迭代生成树裁剪，彻底消除环边与多父共享边（防止死循环或重复条目）。 */
   const reachable = new Set();
-  (function mark(n) {
-    if (reachable.has(n.id)) return;
-    reachable.add(n.id);
-    for (const c of n.children) mark(c);
-  })(root);
+  {
+    const stack = [root];
+    while (stack.length) {
+      const n = stack.pop();
+      if (!n || reachable.has(n.id)) continue;
+      reachable.add(n.id);
+      for (const c of n.children) stack.push(c);
+    }
+  }
 
   const orphans = list.filter(({ node }) => !reachable.has(node.id));
   if (orphans.length) {
@@ -156,47 +160,86 @@ export function buildMessageTree(messages) {
     root.children.sort((a, b) => a.at - b.at);
   }
 
+  pruneToTree(root);
   computeDepths(root);
   assignTimes(root, 0);
   return root;
 }
 
-function computeDepths(node) {
-  if (!node.children.length) { node._depth = 1; return 1; }
-  let max = 0;
-  for (const c of node.children) max = Math.max(max, computeDepths(c));
-  node._depth = 1 + max;
-  return node._depth;
+function pruneToTree(root) {
+  const visited = new Set([root.id]);
+  const stack = [{ node: root, idx: 0, kept: [] }];
+  while (stack.length) {
+    const top = stack[stack.length - 1];
+    const { node } = top;
+    if (top.idx < node.children.length) {
+      const c = node.children[top.idx++];
+      if (c && !visited.has(c.id)) {
+        visited.add(c.id);
+        top.kept.push(c);
+        stack.push({ node: c, idx: 0, kept: [] });
+      }
+    } else {
+      node.children = top.kept;
+      stack.pop();
+    }
+  }
 }
 
-function assignTimes(node, parentAt, fallbackAt) {
-    /* 只有带 message 的节点代表真实消息，参与时间修正。
-     message: null 的节点（虚拟根、DeepSeek 的占位 root）是纯容器，
-     跳过修正、也不推进 cur —— 否则它们的 at=0 会被误判为「缺时间」
-     而被补成 Date.now()，把整棵子树的时间戳都拉到当下。
-
-     修正分两种：
-       'bump'  —— 为了让时间严格递增（父时间 + 1ms）。
-                  原始 rawStamp 依然可信，只差 1ms，可重新生成。
-       'infer' —— 整条父链都没有时间。用 fallbackAt（对话的 inserted_at /
-                  树里最早的时间）兜底，**绝不使用 Date.now()**：
-                  用"现在"会让导入的记录排在所有真实记录之后，
-                  blockId 也随之改变，引用和回复计数都会错位。
-                  只有在整份文件一点时间信息都没有时才落到 1。 */
-  let cur = parentAt;
-  if (node.message) {
-    if (!node.at || node.at <= parentAt) {
-      if (parentAt > 0) {
-        node.at = parentAt + 1;
-        node._atAdjusted = 'bump';
-      } else {
-        node.at = (fallbackAt && fallbackAt > 0) ? fallbackAt : 1;
-        node._atAdjusted = 'infer';
-      }
-    }
-    cur = node.at;
+function computeDepths(root) {
+  const order = [];
+  const stack = [root];
+  while (stack.length) {
+    const n = stack.pop();
+    order.push(n);
+    for (const c of n.children) stack.push(c);
   }
-  for (const c of node.children) assignTimes(c, cur, fallbackAt);
+  for (let i = order.length - 1; i >= 0; i--) {
+    const n = order[i];
+    let max = 0;
+    for (const c of n.children) if (c._depth > max) max = c._depth;
+    n._depth = 1 + max;
+  }
+  return root._depth;
+}
+
+function assignTimes(root, initParentAt, fallbackAt) {
+  /* 只有带 message 的节点代表真实消息，参与时间修正。
+     message: null 的节点（虚拟根、DeepSeek 的占位 root）是纯容器，
+     跳过修正、也不推进 cur —— 否则它们的 at=0 会被误判为「缺时间」。
+     当父节点本身是 'infer' 占位时间时，同样缺失时间的子节点也标记为 'infer'，
+     避免后续 rescueInferredTimes 只救根而把整条子链留在 1970-01。 */
+  const stack = [{ node: root, parentAt: initParentAt, parentInferred: false }];
+  while (stack.length) {
+    const { node, parentAt, parentInferred } = stack.pop();
+    let cur = parentAt;
+    let curInferred = parentInferred;
+    if (node.message) {
+      if (!node.at) {
+        if (parentAt > 0 && !parentInferred) {
+          node.at = parentAt + 1;
+          node._atAdjusted = 'bump';
+          curInferred = false;
+        } else {
+          node.at = (fallbackAt && fallbackAt > 0)
+            ? fallbackAt
+            : (parentAt > 0 ? parentAt + 1 : 1);
+          node._atAdjusted = 'infer';
+          curInferred = true;
+        }
+      } else if (node.at <= parentAt) {
+        node.at = parentAt + 1;
+        node._atAdjusted = parentInferred ? 'infer' : 'bump';
+        curInferred = parentInferred;
+      } else {
+        curInferred = false;
+      }
+      cur = node.at;
+    }
+    for (let i = node.children.length - 1; i >= 0; i--) {
+      stack.push({ node: node.children[i], parentAt: cur, parentInferred: curInferred });
+    }
+  }
 }
 
 /* ============================================================
@@ -292,35 +335,41 @@ function syncTopicTimes(t, sourceMs) {
  * 把"完全没有时间"的消息从占位值（1）挪到 baseMs 起的连续毫秒。
  * 这样导入的记录仍然落在**源对话的年份**里，而不是 1970 / 或今天。
  */
-function rescueInferredTimes(node, startMs) {
+function rescueInferredTimes(root, startMs) {
   let t = startMs;
-  const visit = n => {
+  const stack = [root];
+  while (stack.length) {
+    const n = stack.pop();
+    if (!n) continue;
     if (n.message && n._atAdjusted === 'infer') {
       n.at = t;
       t += 1;
     }
-    for (const c of n.children) visit(c);
-  };
-  visit(node);
+    for (let i = n.children.length - 1; i >= 0; i--) stack.push(n.children[i]);
+  }
 }
 
-function findFirstAt(node) {
-  if (node.at) return node.at;
-  for (const c of node.children) {
-    const r = findFirstAt(c);
-    if (r) return r;
+function findFirstAt(root) {
+  const stack = [root];
+  while (stack.length) {
+    const n = stack.pop();
+    if (!n) continue;
+    if (n.at && n._atAdjusted !== 'infer') return n.at;
+    for (let i = n.children.length - 1; i >= 0; i--) stack.push(n.children[i]);
   }
   return 0;
 }
 
 /* 树里最早的消息时间 —— 比"第一条"更稳（源里可能乱序） */
-function findMinAt(node) {
+function findMinAt(root) {
   let best = 0;
-  const visit = n => {
-    if (n.at && (!best || n.at < best)) best = n.at;
-    for (const c of n.children) visit(c);
-  };
-  visit(node);
+  const stack = [root];
+  while (stack.length) {
+    const n = stack.pop();
+    if (!n) continue;
+    if (n.at && n._atAdjusted !== 'infer' && (!best || n.at < best)) best = n.at;
+    for (let i = n.children.length - 1; i >= 0; i--) stack.push(n.children[i]);
+  }
   return best;
 }
 
@@ -342,140 +391,158 @@ function contentItemsOf(node, extractContent) {
 }
 
 function activePathSet(root, activeId) {
-  if (!activeId) return null;
-  const path = [];
-  const find = n => {
-    if (!n) return false;
-    if (String(n.id) === String(activeId)) { path.push(n); return true; }
-    for (const c of n.children || []) {
-      if (find(c)) { path.push(n); return true; }
+  if (!activeId || !root) return null;
+  const target = String(activeId);
+  const parentOf = new Map();
+  const stack = [root];
+  let found = null;
+  while (stack.length) {
+    const n = stack.pop();
+    if (!n) continue;
+    if (String(n.id) === target) { found = n; break; }
+    for (let i = (n.children || []).length - 1; i >= 0; i--) {
+      const c = n.children[i];
+      parentOf.set(c, n);
+      stack.push(c);
     }
-    return false;
-  };
-  if (!find(root)) return null;
-  return new Set(path.map(n => String(n.id)));
+  }
+  if (!found) return null;
+  const set = new Set();
+  for (let cur = found; cur; cur = parentOf.get(cur)) set.add(String(cur.id));
+  return set;
 }
 
-function walkSubtree(node, parentUser, ctx, extractContent, defaultTz, activeSet) {
+function walkSubtree(startNode, parentUser, ctx, extractContent, defaultTz, activeSet) {
+  /* 主路径用循环展开，避免 4000+ 轮长对话递归栈溢出；仅分支子话题按分支层级递归 */
+  let node = startNode;
   let myUser = parentUser;
+  const branchPoints = [];
 
-  if (node.message && node.at) {
-    const items = contentItemsOf(node, extractContent);
+  while (node) {
+    if (node.message && node.at) {
+      const items = contentItemsOf(node, extractContent);
 
-    for (const item of items) {
-      if (!item || item.role === 'skip') continue;
-      if (!item.text && !item.thinking) continue;
+      for (const item of items) {
+        if (!item || item.role === 'skip') continue;
+        if (!item.text && !item.thinking) continue;
 
-      const tz = item.tzOffset != null ? item.tzOffset : defaultTz;
+        const tz = item.tzOffset != null ? item.tzOffset : defaultTz;
 
-      /* rawStamp 处理：
-         - 'bump'  → 时间 +N ms，用原始时区重新生成（保留 blockId 稳定）
-         - 'infer' → 时间完全推断，rawStamp 不可信，丢弃
-         - 无修正  → 原样保留 */
-      let rawStamp = item.rawStamp;
-      if (rawStamp) {
-        const adj = node._atAdjusted;
-        if (adj === 'infer') rawStamp = null;
-        else if (adj === 'bump') rawStamp = regenRawStamp(node.at, tz);
-      }
-
-      if (item.role === 'user') {
-        const entry = {
-          id: uid(),
-          _role: 'user',
-          text: item.text || '',
-          createdAt: node.at,
-          edited: false, editedAt: null,
-          _tzOffset: tz,
-          _scope: ctx.scopeId,
-        };
-        if (rawStamp) entry._rawStamp = rawStamp;
-        if (item.copy && item.copy.length) entry._copy = item.copy;
-        ctx.entries.push(entry);
-        myUser = entry;
-
-      } else if (item.role === 'assistant') {
-        let body = '';
-        if (item.thinking) {
-          const safe = String(item.thinking).replace(/(^|\n):::/g, '$1\\:::');
-          body = ':::think\n' + safe + '\n:::';
+        /* rawStamp 处理：
+           - 'bump'  → 时间 +N ms，用原始时区重新生成（保留 blockId 稳定）
+           - 'infer' → 时间完全推断，rawStamp 不可信，丢弃
+           - 无修正  → 原样保留 */
+        let rawStamp = item.rawStamp;
+        if (rawStamp) {
+          const adj = node._atAdjusted;
+          if (adj === 'infer') rawStamp = null;
+          else if (adj === 'bump') rawStamp = regenRawStamp(node.at, tz);
         }
-        if (item.text) body = body ? body + '\n\n' + item.text : item.text;
 
-        const entry = {
-          id: uid(),
-          _role: 'assistant',
-          text: body,
-          createdAt: node.at,
-          edited: false, editedAt: null,
-          _replyTo: myUser,             /* 父链上最近的 user（含同 node 内先出现的） */
-          _tzOffset: tz,
-          _scope: ctx.scopeId,
-        };
-        if (rawStamp) entry._rawStamp = rawStamp;
-        if (item.copy && item.copy.length) entry._copy = item.copy;
-        ctx.entries.push(entry);
+        if (item.role === 'user') {
+          const entry = {
+            id: uid(),
+            _role: 'user',
+            text: item.text || '',
+            createdAt: node.at,
+            edited: false, editedAt: null,
+            _tzOffset: tz,
+            _scope: ctx.scopeId,
+          };
+          if (rawStamp) entry._rawStamp = rawStamp;
+          if (item.copy && item.copy.length) entry._copy = item.copy;
+          ctx.entries.push(entry);
+          myUser = entry;
+
+        } else if (item.role === 'assistant') {
+          let body = '';
+          if (item.thinking) {
+            const safe = String(item.thinking).replace(/(^|\n):::/g, '$1\\:::');
+            body = ':::think\n' + safe + '\n:::';
+          }
+          if (item.text) body = body ? body + '\n\n' + item.text : item.text;
+
+          const entry = {
+            id: uid(),
+            _role: 'assistant',
+            text: body,
+            createdAt: node.at,
+            edited: false, editedAt: null,
+            _replyTo: myUser,             /* 父链上最近的 user（含同 node 内先出现的） */
+            _tzOffset: tz,
+            _scope: ctx.scopeId,
+          };
+          if (rawStamp) entry._rawStamp = rawStamp;
+          if (item.copy && item.copy.length) entry._copy = item.copy;
+          ctx.entries.push(entry);
+        }
       }
     }
-  }
 
-  if (!node.children.length) return;
+    if (!node.children.length) break;
 
-  /* 主分支 = 有真实内容的优先，其次最深子树，其次时间最新。
-     失败重试（"服务器繁忙"）不能当主回答 —— 否则打开先看到失败，
-     真正的答案藏在翻页里。 */
-  const transientOf = new Map(
-    node.children.map(c => [c, peekTransientChild(c, extractContent) ? 1 : 0])
-  );
-  const children = [...node.children].sort((a, b) => {
-    const ta = transientOf.get(a) || 0;
-    const tb = transientOf.get(b) || 0;
-    if (ta !== tb) return ta - tb;
-    if (a._depth !== b._depth) return b._depth - a._depth;
-    return b.at - a.at;
-  });
+    /* 主分支 = 有真实内容的优先，其次最深子树，其次时间最新。
+       失败重试（"服务器繁忙"）不能当主回答 —— 否则打开先看到失败，
+       真正的答案藏在翻页里。 */
+    const transientOf = new Map(
+      node.children.map(c => [c, peekTransientChild(c, extractContent) ? 1 : 0])
+    );
+    const children = [...node.children].sort((a, b) => {
+      const ta = transientOf.get(a) || 0;
+      const tb = transientOf.get(b) || 0;
+      if (ta !== tb) return ta - tb;
+      if (a._depth !== b._depth) return b._depth - a._depth;
+      return b.at - a.at;
+    });
 
-  if (activeSet) {
-    const activeChild = children.find(c => activeSet.has(String(c.id)));
-    if (activeChild) {
-      const ai = children.indexOf(activeChild);
-      if (ai > 0) { children.splice(ai, 1); children.unshift(activeChild); }
-    }
-  }
-
-  const beforeMain = ctx.entries.length;
-  walkSubtree(children[0], myUser, ctx, extractContent, defaultTz, activeSet);
-
-  /* 主路径走完后先记住"主回答"这条 —— 后面用它当变体的锚点 */
-  const anchorReply = findAnchorReply(ctx, myUser, beforeMain);
-  let altInserted = 0;
-
-  for (let i = 1; i < children.length; i++) {
-    const subCtx = {
-      scopeId: nextScopeId(),
-      title: '',
-      createdAtMs: 0,
-      entries: [],
-      branches: [],
-      _fromUser: myUser,
-    };
-    walkSubtree(children[i], myUser, subCtx, extractContent, defaultTz, activeSet);
-    if (!subCtx.entries.length) continue;
-    subCtx.createdAtMs = subCtx.entries[0].createdAt;
-    subCtx.title = branchTitle(subCtx);
-    /* ★ 叶子再生成（只有一条 assistant、没有后续）→ 收进主回答的"变体"，
-         不再建子话题。有后续的分支仍然保留为子话题。 */
-    if (isLeafRegeneration(subCtx) && anchorReply) {
-      const v = subCtx.entries[0];
-      v._scope = ctx.scopeId;      /* 和主回答同一个话题 */
-      v._altOf = anchorReply;
-      const at = ctx.entries.indexOf(anchorReply);
-      ctx.entries.splice(at + 1 + altInserted, 0, v);
-      altInserted++;
-      continue;
+    if (activeSet) {
+      const activeChild = children.find(c => activeSet.has(String(c.id)));
+      if (activeChild) {
+        const ai = children.indexOf(activeChild);
+        if (ai > 0) { children.splice(ai, 1); children.unshift(activeChild); }
+      }
     }
 
-    ctx.branches.push(subCtx);
+    const beforeMain = ctx.entries.length;
+    if (children.length > 1) {
+      branchPoints.push({ myUser, beforeMain, rest: children.slice(1) });
+    }
+    node = children[0];
+  }
+
+  /* 逆序处理分叉点（与原递归回溯顺序一致） */
+  for (let b = branchPoints.length - 1; b >= 0; b--) {
+    const bp = branchPoints[b];
+    const anchorReply = findAnchorReply(ctx, bp.myUser, bp.beforeMain);
+    let altInserted = 0;
+
+    for (const child of bp.rest) {
+      const subCtx = {
+        scopeId: nextScopeId(),
+        title: '',
+        createdAtMs: 0,
+        entries: [],
+        branches: [],
+        _fromUser: bp.myUser,
+      };
+      walkSubtree(child, bp.myUser, subCtx, extractContent, defaultTz, activeSet);
+      if (!subCtx.entries.length) continue;
+      subCtx.createdAtMs = subCtx.entries[0].createdAt;
+      subCtx.title = branchTitle(subCtx);
+      /* ★ 叶子再生成（只有一条 assistant、没有后续）→ 收进主回答的"变体"，
+           不再建子话题。有后续的分支仍然保留为子话题。 */
+      if (isLeafRegeneration(subCtx) && anchorReply) {
+        const v = subCtx.entries[0];
+        v._scope = ctx.scopeId;      /* 和主回答同一个话题 */
+        v._altOf = anchorReply;
+        const at = ctx.entries.indexOf(anchorReply);
+        ctx.entries.splice(at + 1 + altInserted, 0, v);
+        altInserted++;
+        continue;
+      }
+
+      ctx.branches.push(subCtx);
+    }
   }
 }
 
@@ -690,10 +757,35 @@ function processReplyHeaders(topic, topicIdMap, parentInfo, rawTexts) {
 /* 每批复制多少个附件。30 是"一个队列任务别太长"和"别切太碎"的折中。 */
 const COPY_BATCH = 30;
 
+/* 路径安全校验：拒绝目录穿越（..）、绝对路径与 Windows 盘符 */
+function isSafeSingleSegment(name) {
+  const s = String(name || '');
+  if (!s || s === '.' || s === '..') return false;
+  if (/[\\/:\0\r\n]/.test(s)) return false;
+  return true;
+}
+
+function isSafeRelPath(rel) {
+  const s = String(rel || '').replace(/\\/g, '/');
+  if (!s || s.startsWith('/') || /^[A-Za-z]:/.test(s) || /[\0\r\n]/.test(s)) return false;
+  const parts = s.split('/');
+  for (const p of parts) {
+    if (!p || p === '.' || p === '..') return false;
+  }
+  return true;
+}
+
 /* 把一段写盘工作放进主队列；没有 step 时直接执行（测试 / 兼容旧调用）。
-   有 step 时，导入的每一步都会单独入队，用户写操作可以在两步之间插进来。 */
+   有 step 时，导入的每一步都会单独入队，用户写操作可以在两步之间插进来。
+   enqueue 返回 { ok: false, err } 时主动抛错，绝不静默当成功。 */
 async function runStep(opts, fn) {
-  if (opts && typeof opts.step === 'function') return opts.step(fn);
+  if (opts && typeof opts.step === 'function') {
+    const r = await opts.step(fn);
+    if (r && typeof r === 'object' && r.ok === false) {
+      throw (r.err || new Error('磁盘写入失败'));
+    }
+    return r;
+  }
   return fn(opts && typeof opts.report === 'function' ? opts.report : () => {});
 }
 
@@ -705,6 +797,10 @@ function workTick(opts, rep) {
 }
 
 async function copyOnePhoto(photoDir, attachmentsDir, fname) {
+  if (!isSafeSingleSegment(fname)) {
+    console.warn('[import] 拒绝非法图片文件名', fname);
+    return false;
+  }
   /* 注意：Tauri 的 resolveFile 只返回伪句柄，不检查文件是否存在；
      真正读文件是在 getFile() 才抛错。因此候选路径必须在同一个 try 里
      完成 resolve + getFile，不能只在 resolveFile 上做 fallback。
@@ -726,11 +822,18 @@ async function copyOnePhoto(photoDir, attachmentsDir, fname) {
 }
 
 async function copyOneSticker(photoDir, attachmentsDir, source, target) {
-  const src = String(source || '').replace(/\\/g, '/');
+  const src = String(source || '').replace(/\\/g, '/').replace(/^\.\//, '');
+  if (!isSafeSingleSegment(target) || !isSafeRelPath(src)) {
+    console.warn('[import] 拒绝非法附件路径', source, target);
+    return false;
+  }
   const base = src.split('/').pop();
   const candidates = [src];
   if (src.startsWith('chat_sessions/')) candidates.push(src.slice('chat_sessions/'.length));
-  if (base && base !== src) candidates.push(base);
+  if (base && base !== src && isSafeSingleSegment(base)) candidates.push(base);
+  if (base && isSafeSingleSegment(base) && !candidates.includes('photos/' + base)) {
+    candidates.push('photos/' + base);
+  }
   let lastErr = null;
   for (const rel of candidates) {
     try {
@@ -824,24 +927,31 @@ async function writeTopic(parentDir, topic, source, opts) {
     const { makePinLogText, firstLastByTarget } = await import('./pins.js');
     const ref = '~' + topicCreatedAt;
     const logs = firstLastByTarget(pinEvents, target => entryBlockId(target));
+    const usedMs = new Set(topic.entries.map(e => e.createdAt));
+    const tz = -new Date().getTimezoneOffset();
     for (const ev of logs) {
       const tgt = ev.target;
       if (!tgt) continue;
-      topic.entries.push({
+      let at = ev.at || Date.now();
+      while (usedMs.has(at)) at++;
+      usedMs.add(at);
+      const pinEntry = {
         id: uid(),
         text: makePinLogText({
           topicRef: ref,
           blockId: entryBlockId(tgt),
           preview: tgt.text,
-          at: ev.at || Date.now(),
+          at,
           actor: ev.actor || '我',
           action: ev.action,
         }),
-        createdAt: ev.at || Date.now(),
+        createdAt: at,
         edited: false,
         editedAt: null,
-        _tzOffset: -new Date().getTimezoneOffset(),
-      });
+        _tzOffset: tz,
+      };
+      pinEntry._writeStamp = stampForWrite(pinEntry);
+      topic.entries.push(pinEntry);
     }
     topic.entries.sort((a, b) => a.createdAt - b.createdAt);
   }
@@ -895,6 +1005,12 @@ async function writeTopic(parentDir, topic, source, opts) {
     pinned: node.pinned,
     folds: [],
     _hasOldFile: false,
+    _entryFiles: [...months].sort().map(mk => '_记录-' + mk + '.md'),
+    _loadedFiles: new Set([...months].map(mk => '_记录-' + mk + '.md')),
+    _allLoaded: true,
+    _metaLoaded: true,
+    _lastAccessAt: Date.now(),
+    _loadErrors: new Set(),
     silent: false,
     _entriesLoaded: true,
   };
@@ -1134,7 +1250,6 @@ export function buildUserMessageAggregate(conversations) {
     };
     if (e._tzOffset != null) x._tzOffset = e._tzOffset;
     if (e._rawStamp) x._rawStamp = e._rawStamp;
-    if (e._writeStamp) x._writeStamp = e._writeStamp;
     if (e._copy && e._copy.length) x._copy = e._copy.map(c => Object.assign({}, c));
     return x;
   });
@@ -1148,17 +1263,152 @@ export function buildUserMessageAggregate(conversations) {
 }
 
 
+/* ---------- QQ 自动按「私聊 / 群聊」分容器子话题 ---------- */
+
+const QQ_GROUP_TITLE = { private: '私聊', group: '群聊' };
+
+function qqChatKindFromFileName(name) {
+  const s = String(name || '').trim();
+  if (/^group_/i.test(s)) return 'group';
+  if (/^friend_/i.test(s)) return 'private';
+  return '';
+}
+
+/**
+ * 在 parent 下查找或创建同名分类子话题（如「私聊」「群聊」）。
+ * 已存在同名子话题时直接复用，避免多次导入生成重复的「私聊 (2)」。
+ */
+export async function ensureGroupSubtopic(parent, title, opts) {
+  opts = opts || {};
+  const existing = (parent.children || []).find(c => c && c.title === title);
+  if (existing) return { node: existing, created: false };
+
+  const parentDir = dirOf(parent);
+  if (!parentDir) throw new Error('目标话题目录不可用');
+
+  const used = opts._usedTopicTimes || new Set();
+  opts._usedTopicTimes = used;
+  let ms = Date.now();
+  while (used.has(ms)) ms++;
+  used.add(ms);
+  const topicCreatedAt = fmtStamp(ms);
+
+  let dirName = null;
+  let dir = null;
+  await runStep(opts, async () => {
+    dirName = await uniqueName(parentDir, sanitizeName(title));
+    dir = await Storage.getDir(parentDir, dirName, { create: true });
+    await atomicWriteText(dir, '_话题.json', JSON.stringify({
+      createdAt: topicCreatedAt,
+      source: opts.source || 'qq',
+      sourceId: null,
+      intro: '',
+    }, null, 2));
+  });
+  if (!dir) throw new Error('创建分类话题目录失败：' + title);
+
+  const node = {
+    id: uid(),
+    title: dirName,
+    _name: dirName,
+    _dir: dir,
+    topicId: topicCreatedAt,
+    source: opts.source || 'qq',
+    sourceId: null,
+    intro: '',
+    owner: null,
+    entries: [],
+    children: [],
+    pinned: [],
+    folds: [],
+    _hasOldFile: false,
+    _entryFiles: [],
+    _loadedFiles: new Set(),
+    _allLoaded: true,
+    _metaLoaded: true,
+    _lastAccessAt: Date.now(),
+    _loadErrors: new Set(),
+    silent: false,
+    _entriesLoaded: true,
+  };
+  parent.children.push(node);
+  if (opts.stats) opts.stats.topics = (opts.stats.topics || 0) + 1;
+  return { node, created: true };
+}
+
+/**
+ * 按需把一批已解析的对话分别写入目标父话题，或按 chatKind 归入「私聊」「群聊」子话题。
+ */
+export async function importConversationsIntoParent(parent, conversations, importFn, opts) {
+  opts = opts || {};
+  const touchedParents = opts.touchedParents instanceof Set ? opts.touchedParents : new Set();
+  const createdAll = [];
+
+  if (!opts.groupByQQKind) {
+    const created = await importFn(dirOf(parent), conversations, null, {
+      photoDir: opts.photoDir,
+      step: opts.step,
+      stats: opts.stats,
+      _usedTopicTimes: opts._usedTopicTimes,
+    });
+    for (const n of created) {
+      parent.children.push(n);
+      createdAll.push(n);
+    }
+    touchedParents.add(parent);
+    return createdAll;
+  }
+
+  const buckets = new Map([['private', []], ['group', []], ['', []]]);
+  for (const conv of conversations) {
+    const k = (conv && (conv.chatKind === 'private' || conv.chatKind === 'group')) ? conv.chatKind : '';
+    buckets.get(k).push(conv);
+  }
+
+  for (const [kind, list] of buckets) {
+    if (!list.length) continue;
+    let target = parent;
+    if (kind && QQ_GROUP_TITLE[kind]) {
+      const res = await ensureGroupSubtopic(parent, QQ_GROUP_TITLE[kind], {
+        step: opts.step,
+        stats: opts.stats,
+        _usedTopicTimes: opts._usedTopicTimes,
+        source: 'qq',
+      });
+      target = res.node;
+      touchedParents.add(parent);
+    }
+    const created = await importFn(dirOf(target), list, null, {
+      photoDir: opts.photoDir,
+      step: opts.step,
+      stats: opts.stats,
+      _usedTopicTimes: opts._usedTopicTimes,
+    });
+    for (const n of created) {
+      target.children.push(n);
+      createdAll.push(n);
+    }
+    touchedParents.add(target);
+  }
+  return createdAll;
+}
+
 function pickConversations(openTopicPicker, conversations, source) {
   return new Promise(resolve => {
     let settled = false;
     const done = v => { if (!settled) { settled = true; resolve(v); } };
     const canAggregate = USER_AGG_SOURCES.has(source);
+    const isQQ = source === 'qq';
 
-    const items = conversations.map((c, i) => ({
-      id: String(i),
-      title: c && c.title ? c.title : '未命名',
-      subtitle: convCount(c) + ' 条',
-    }));
+    const items = conversations.map((c, i) => {
+      const kindLabel = isQQ && c && c.chatKind && QQ_GROUP_TITLE[c.chatKind]
+        ? QQ_GROUP_TITLE[c.chatKind] + ' · ' : '';
+      return {
+        id: String(i),
+        title: c && c.title ? c.title : '未命名',
+        subtitle: kindLabel + convCount(c) + ' 条',
+      };
+    });
 
     const md = openTopicPicker({
       mode: 'multi',
@@ -1168,13 +1418,17 @@ function pickConversations(openTopicPicker, conversations, source) {
       okText: '导入选中',
       items,
       preselect: items.map(it => it.id),
-      optionLabel: canAggregate ? '同时抽取用户消息（另建一个聚合话题）' : '',
+      optionLabel: canAggregate
+        ? '同时抽取用户消息（另建一个聚合话题）'
+        : (isQQ ? '自动分为「私聊」和「群聊」两个子话题' : ''),
       optionHint: canAggregate
         ? '完整对话仍会正常导入；另外生成一个只含最长主路径用户消息的话题。'
-        : '',
-      onPickMulti: (ids, aggregate) => done({
+        : (isQQ ? '按聊天类型归类到目标话题下的「私聊」/「群聊」（已有同名子话题则直接复用）。' : ''),
+      optionChecked: isQQ,
+      onPickMulti: (ids, optionVal) => done({
         indices: ids.map(Number),
-        aggregate: !!aggregate,
+        aggregate: canAggregate ? !!optionVal : false,
+        groupByQQKind: isQQ ? !!optionVal : false,
       }),
     });
 
@@ -1190,65 +1444,101 @@ function pickConversations(openTopicPicker, conversations, source) {
 }
 
 
-async function showImportConfirmDialog(source, count, ui, fixedPhotoDir) {
-  return new Promise(resolve => {
-    let photoDir = fixedPhotoDir || null;
-    let confirmed = false;
+async function showImportConfirmDialog(source, count, ui, fixedPhotoDir, extraOpts) {
+  let photoDir = fixedPhotoDir || null;
+  const askQQGroup = !!(extraOpts && extraOpts.askQQGroup);
+  let groupByQQKind = askQQGroup ? (extraOpts.defaultQQGroup !== false) : false;
+  for (;;) {
+    const res = await new Promise(resolve => {
+      let confirmed = false;
+      let pickAndroid = false;
 
-    const sourceName = {
-      deepseek: 'DeepSeek', claude: 'Claude', qwen: '千问', telegram: 'Telegram', qq: 'QQ',
-    }[source] || source;
+      const sourceName = {
+        deepseek: 'DeepSeek', claude: 'Claude', qwen: '千问', telegram: 'Telegram', qq: 'QQ',
+      }[source] || source;
 
-    const md = ui.openModal(
-      `<h3>确认导入</h3>
-       <p class="sub">检测到 <b>${sourceName}</b> 导出格式。<br>包含 <b>${count}</b> 个话题。</p>
-       <div style="margin:14px 0; padding:12px; background:var(--paper); border-radius:8px;">
-         <p style="font-size:12.5px; margin-bottom:8px; color:var(--ink2);">如果导出包含图片/文件，请选择导出根目录（DeepSeek 是包含 chat_sessions 的那一层；Telegram 是包含 photos 的那一层）：</p>
-         <div style="display:flex; align-items:center; gap:10px;">
-           <button type="button" class="m-btn ghost" id="pickPhotoBtn" style="padding:6px 12px; font-size:12px; flex:none;">选择导出目录</button>
-           <span id="photoStatus" style="font-size:12px; color:var(--ink3); overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">未选择（仅保留文字与路径）</span>
-         </div>
-       </div>
-       <div class="modal-btns">
-         <button class="m-btn ghost" data-close>取消</button>
-         <button class="m-btn" data-ok style="background:var(--accent);color:#F5F1E4">下一步</button>
-       </div>`,
-      () => resolve({ ok: confirmed, photoDir })
-    );
+      const qqGroupHtml = askQQGroup
+        ? `<label class="picker-option" style="margin:10px 0 4px;">
+             <input type="checkbox" id="qqGroupOpt"${groupByQQKind ? ' checked' : ''}>
+             <span>自动分为「私聊」和「群聊」两个子话题<small>按聊天类型归类到目标话题下的「私聊」/「群聊」（已有同名子话题则直接复用）。</small></span>
+           </label>`
+        : '';
 
-    if (fixedPhotoDir) {
-      const st = md.querySelector('#photoStatus');
-      if (st) st.textContent = '已选择导出目录';
-    }
+      const md = ui.openModal(
+        `<h3>确认导入</h3>
+         <p class="sub">检测到 <b>${sourceName}</b> 导出格式。<br>包含 <b>${count}</b> 个话题。</p>
+         <div style="margin:14px 0; padding:12px; background:var(--paper); border-radius:8px;">
+           <p style="font-size:12.5px; margin-bottom:8px; color:var(--ink2);">如果导出包含图片/文件，请选择导出根目录（DeepSeek 是包含 chat_sessions 的那一层；Telegram 是包含 photos 的那一层）：</p>
+           <div style="display:flex; align-items:center; gap:10px;">
+             <button type="button" class="m-btn ghost" id="pickPhotoBtn" style="padding:6px 12px; font-size:12px; flex:none;">选择导出目录</button>
+             <span id="photoStatus" style="font-size:12px; color:var(--ink3); overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">未选择（仅保留文字与路径）</span>
+           </div>
+         </div>${qqGroupHtml}
+         <div class="modal-btns">
+           <button class="m-btn ghost" data-close>取消</button>
+           <button class="m-btn" data-ok style="background:var(--accent);color:#F5F1E4">下一步</button>
+         </div>`,
+        () => resolve({ ok: confirmed, pickAndroid, photoDir, groupByQQKind })
+      );
 
-    md.querySelector('#pickPhotoBtn').addEventListener('click', async () => {
-      try {
-        if (PLATFORM.isTauri) {
-          const dir = await invoke('plugin:dialog|open', {
-            options: { directory: true, multiple: false, title: '选择导出根目录' },
-          });
-          if (dir) {
-            photoDir = dir;
-            md.querySelector('#photoStatus').textContent = dir.split(/[\\\/]/).pop() || dir;
-          }
-        } else {
-          const dir = await window.showDirectoryPicker({ mode: 'read' });
-          if (dir) {
-            photoDir = dir;
-            md.querySelector('#photoStatus').textContent = dir.name;
-          }
+      const qqChk = md && md.querySelector('#qqGroupOpt');
+      if (qqChk) qqChk.addEventListener('change', () => { groupByQQKind = !!qqChk.checked; });
+
+      if (photoDir) {
+        const st = md.querySelector('#photoStatus');
+        if (st) {
+          st.textContent = typeof photoDir === 'string'
+            ? (photoDir.split(/[\\\/]/).pop() || photoDir)
+            : (photoDir.name || '已选择导出目录');
         }
-      } catch (e) {
-        if (e.name !== 'AbortError') ui.toast('选择文件夹失败：' + (e.message || e));
       }
+
+      md.querySelector('#pickPhotoBtn').addEventListener('click', async () => {
+        try {
+          if (PLATFORM.isAndroid) {
+            pickAndroid = true;
+            ui.closeModal();
+            return;
+          }
+          if (PLATFORM.isTauri) {
+            const dir = await invoke('plugin:dialog|open', {
+              options: { directory: true, multiple: false, title: '选择导出根目录' },
+            });
+            if (dir) {
+              photoDir = dir;
+              md.querySelector('#photoStatus').textContent = dir.split(/[\\\/]/).pop() || dir;
+            }
+          } else {
+            const dir = await window.showDirectoryPicker({ mode: 'read' });
+            if (dir) {
+              photoDir = dir;
+              md.querySelector('#photoStatus').textContent = dir.name;
+            }
+          }
+        } catch (e) {
+          if (e.name !== 'AbortError') ui.toast('选择文件夹失败：' + (e.message || e));
+        }
+      });
+
+      md.querySelector('[data-close]').addEventListener('click', ui.closeModal);
+      md.querySelector('[data-ok]').addEventListener('click', () => {
+        confirmed = true;
+        ui.closeModal();
+      });
     });
 
-    md.querySelector('[data-close]').addEventListener('click', ui.closeModal);
-    md.querySelector('[data-ok]').addEventListener('click', () => {
-      confirmed = true;
-      ui.closeModal();
-    });
-  });
+    if (res.pickAndroid) {
+      try {
+        const { pickDirectory } = await import('./picker.js');
+        const dir = await pickDirectory({ title: '选择导出根目录' });
+        if (dir) photoDir = dir;
+      } catch (e) {
+        ui.toast('选择文件夹失败：' + ((e && e.message) || e));
+      }
+      continue;
+    }
+    return { ok: res.ok, photoDir: res.photoDir, groupByQQKind: !!res.groupByQQKind };
+  }
 }
 
 /**
@@ -1346,9 +1636,11 @@ function showImportSummary(ui, stats, meta) {
 async function runIndexedImport({ root, selected, parseFn, importFn, ui,
   openMovePicker, enqueue, beginBusy, endBusy, setBusyLabel,
   renderAll, select, parseInfo, file,
-  source = 'deepseek', label = '会话', loader = loadIndexSessions, batchSize = 5, aggregateUsers = false }) {
+  source = 'deepseek', label = '会话', loader = loadIndexSessions, batchSize = 5,
+  aggregateUsers = false, groupByQQKind = false }) {
   const confirmed = await showImportConfirmDialog(source, selected.length, ui, root);
   if (!confirmed.ok) return;
+  const photoDir = confirmed.photoDir || null;
 
   const hint = '把 ' + selected.length + ' 个' + label + '导入到哪个话题下？';
   openMovePicker(hint, [], async (parentId) => {
@@ -1360,6 +1652,7 @@ async function runIndexedImport({ root, selected, parseFn, importFn, ui,
       pins: 0, services: 0, failedConvs: 0, failures: [],
     };
     const nodes = [];
+    const touchedParents = new Set([parent]);
     const usedTopicTimes = new Set();
     let aggregateBest = null;
     let success = false;
@@ -1385,15 +1678,15 @@ async function runIndexedImport({ root, selected, parseFn, importFn, ui,
         setBusyLabel('正在导入' + label + ' ' + (i + 1) + '/' + selected.length);
         /* 一批一批调用 importAsTopics：它的 step 仍然是 enqueue，
            所以其他保存/编辑任务可以在批次之间和内部穿插执行。 */
-        const created = await importFn(dirOf(parent), loaded.convs, null, {
-          photoDir: root,
+        const created = await importConversationsIntoParent(parent, loaded.convs, importFn, {
+          groupByQQKind,
+          photoDir,
           step: fn => enqueue(fn),
           stats,
           _usedTopicTimes: usedTopicTimes,
+          touchedParents,
         });
-        for (const n of created) { parent.children.push(n); nodes.push(n); }
-        Store.rebuildIndex();
-        resetMeta();
+        for (const n of created) nodes.push(n);
         await new Promise(r => setTimeout(r, 0));
       }
 
@@ -1401,7 +1694,7 @@ async function runIndexedImport({ root, selected, parseFn, importFn, ui,
         if (aggregateBest) {
           try {
             const extra = await importFn(dirOf(parent), [aggregateBest], null, {
-              photoDir: root,
+              photoDir,
               step: fn => enqueue(fn),
               stats,
               _usedTopicTimes: usedTopicTimes,
@@ -1415,8 +1708,10 @@ async function runIndexedImport({ root, selected, parseFn, importFn, ui,
           stats.failures.push('所选会话没有用户消息，未生成聚合话题');
         }
       }
-      const orderRes = await enqueue(() => writeOrder(parent));
-      if (!orderRes.ok) throw (orderRes.err || new Error('写入顺序文件失败'));
+      for (const pNode of touchedParents) {
+        const orderRes = await enqueue(() => writeOrder(pNode));
+        if (!orderRes.ok) throw (orderRes.err || new Error('写入顺序文件失败'));
+      }
       if (!nodes.length) {
         const detail = (parseInfo.indexFailures || []).slice(0, 3).join('；');
         throw new Error('选中的会话没有可导入内容' + (detail ? '：' + detail : ''));
@@ -1426,6 +1721,12 @@ async function runIndexedImport({ root, selected, parseFn, importFn, ui,
       failure = e;
       console.error('[import-index]', e);
     } finally {
+      /* 整批导入（含聚合话题）全部落内存后只重建一次索引，避免 O(N²) 卡顿，
+         同时确保部分导入后抛错时已挂载节点也能被正确索引。 */
+      if (nodes.length) {
+        Store.rebuildIndex();
+        resetMeta();
+      }
       endBusy();
     }
 
@@ -1446,7 +1747,7 @@ async function runIndexedImport({ root, selected, parseFn, importFn, ui,
     }
     renderAll();
     if (nodes[0]) select(nodes[0].id);
-    showImportSummary(ui, stats, { source, photoDir: root });
+    showImportSummary(ui, stats, { source, photoDir });
   });
 }
 
@@ -1464,6 +1765,15 @@ async function pickImportRoot(ui, opts) {
   const title = opts.title || '选择导出目录';
   const hint = opts.hint || '请选择导出根目录。';
   const nativeTitle = opts.nativeTitle || title;
+  if (PLATFORM.isAndroid) {
+    try {
+      const { pickDirectory } = await import('./picker.js');
+      return await pickDirectory({ title: nativeTitle });
+    } catch (e) {
+      ui.toast('选择目录失败：' + ((e && e.message) || e));
+      return null;
+    }
+  }
   return new Promise(resolve => {
     let settled = false;
     let root = null;
@@ -1534,9 +1844,11 @@ function pickIndexEntries(openTopicPicker, entries, opts) {
       preselect: [],
       optionLabel: opts.optionLabel || '',
       optionHint: opts.optionHint || '',
-      onPickMulti: (ids, aggregate) => done({
+      optionChecked: !!opts.optionChecked,
+      onPickMulti: (ids, optVal) => done({
         indices: ids.map(Number),
-        aggregate: !!aggregate,
+        aggregate: !!optVal,
+        option: !!optVal,
       }),
     });
     const root = typeof document !== 'undefined' ? document.getElementById('modalRoot') : null;
@@ -1555,6 +1867,10 @@ async function loadIndexSessions(root, entries, parseFn) {
   const failures = [];
   for (const entry of entries) {
     const id = String(entry.id);
+    if (!isSafeSingleSegment(id)) {
+      failures.push('非法会话 ID：' + (entry.title || id));
+      continue;
+    }
     let text = null;
     for (const rel of ['chat_sessions/' + id + '.json', id + '.json']) {
       try {
@@ -1604,13 +1920,15 @@ function qqIndexOfFile(name) {
   const base = String(name || '').replace(/\.json$/i, '');
   const m = /^(friend|group)_(.*)_(\d+)_(\d{8})_(\d{6,})$/i.exec(base);
   const kind = m ? m[1].toLowerCase() : '';
+  const chatKind = kind === 'group' ? 'group' : kind === 'friend' ? 'private' : '';
   const title = m && m[2] ? m[2] : base;
   const ymd = m ? m[4] : '';
   const date = ymd ? ymd.slice(0, 4) + '-' + ymd.slice(4, 6) + '-' + ymd.slice(6, 8) : '';
-  const typeLabel = kind === 'group' ? '群聊' : kind === 'friend' ? '私聊' : '';
+  const typeLabel = chatKind === 'group' ? '群聊' : chatKind === 'private' ? '私聊' : '';
   return {
     id: name,
     fileName: name,
+    chatKind,
     title,
     message_count: 0,
     updated_at: date,
@@ -1634,15 +1952,25 @@ async function loadQQBatch(root, entries, parseFn) {
   for (let i = 0; i < entries.length; i++) {
     if (i > 0 && i % 5 === 0) await new Promise(r => setTimeout(r, 0));
     const entry = entries[i];
+    const fname = entry.fileName || entry.id;
+    if (!isSafeSingleSegment(fname)) {
+      failures.push('非法文件名：' + (entry.title || fname));
+      continue;
+    }
     let text;
-    try { text = await Storage.readText(root, entry.fileName || entry.id); }
+    try { text = await Storage.readText(root, fname); }
     catch (e) {
       failures.push('读取失败：' + (entry.title || entry.fileName || entry.id));
       continue;
     }
     try {
       const parsed = parseFn(text);
-      if (parsed && parsed.length) convs.push(...parsed);
+      if (parsed && parsed.length) {
+        for (const c of parsed) {
+          if (c && !c.chatKind && entry.chatKind) c.chatKind = entry.chatKind;
+        }
+        convs.push(...parsed);
+      }
       else failures.push('没有可导入内容：' + (entry.title || entry.fileName || entry.id));
     } catch (e) {
       failures.push('解析失败：' + (entry.title || entry.fileName || entry.id) +
@@ -1691,10 +2019,14 @@ export async function runQQDirectoryImport(deps) {
     title: '选择要导入的 QQ 聊天',
     hint: '目录中有 ' + index.entries.length + ' 个聊天文件，只导入勾选的。',
     okText: '导入选中',
+    optionLabel: '自动分为「私聊」和「群聊」两个子话题',
+    optionHint: '按聊天类型归类到目标话题下的「私聊」/「群聊」（已有同名子话题则直接复用）。',
+    optionChecked: true,
   });
   if (picked === null) { ui.toast('已取消导入'); return; }
   if (!picked.indices.length) { ui.toast('没有选中任何聊天'); return; }
   const selected = picked.indices.map(i => index.entries[i]).filter(Boolean);
+  const groupByQQKind = !!picked.option;
 
   const parseInfo = {
     skippedEmptyConversations: 0,
@@ -1709,9 +2041,30 @@ export async function runQQDirectoryImport(deps) {
     enqueue, beginBusy, endBusy, setBusyLabel,
     renderAll, select, parseInfo, file: null,
     source: 'qq', label: '聊天', loader: loadQQBatch, batchSize: 1,
+    groupByQQKind,
   });
 }
 
+
+/* 基于文件头部特征把最可能的适配器排到最前面，避免大文件被连续 JSON.parse 5-6 遍 */
+function orderAttemptsByHint(text, attempts) {
+  const head = String(text || '').slice(0, 64 * 1024);
+  let prefer = null;
+  if (/"chat_messages"\s*:/.test(head)) prefer = 'claude';
+  else if (/"chat"\s*:\s*\{[\s\S]{0,4000}"history"\s*:/.test(head)) prefer = 'qwen';
+  else if (/"chats"\s*:\s*\{[\s\S]{0,2000}"list"\s*:\s*\[/.test(head) ||
+    /"type"\s*:\s*"(personal_chat|private_group|private_supergroup|public_supergroup|private_channel|public_channel|bot_chat)"/.test(head)) {
+    prefer = 'telegram';
+  } else if (/"chatInfo"\s*:/.test(head) || (/"metadata"\s*:/.test(head) && /"messages"\s*:/.test(head))) {
+    prefer = 'qq';
+  } else if (/"mapping"\s*:/.test(head) || /"fragments"\s*:/.test(head)) {
+    prefer = 'deepseek';
+  }
+  if (!prefer) return attempts;
+  const hit = attempts.filter(a => a[0] === prefer);
+  const rest = attempts.filter(a => a[0] !== prefer);
+  return [...hit, ...rest];
+}
 
 export async function runImportFile(file, deps) {
   deps = deps || {};
@@ -1724,7 +2077,7 @@ export async function runImportFile(file, deps) {
 
   /* ★ 读文件 + 解析可能很慢（大导出几十 MB）。先点亮小灯并让出一帧，
      否则用户看到的是"点了导入但完全没反应"。 */
-  let conversations = null, source = '', importFn = null, aggregateUsers = false;
+  let conversations = null, source = '', importFn = null, aggregateUsers = false, groupByQQKind = false;
   let indexedEntries = null, fixedRoot = null, indexedMode = false;
   const parseInfo = {
     skippedEmptyConversations: 0,
@@ -1737,44 +2090,49 @@ export async function runImportFile(file, deps) {
   try {
     await nextFrame();
 
-    const _warn = console.warn;
-    console.warn = () => {};
-    try {
-      /* Telegram 导出通常是最大的文件：先用 64KB 头判断格式，
-         命中就直接流式解析，不再把整个文件读成字符串 + JSON 树。 */
-      let head = '';
-      if (file && typeof file.slice === 'function') {
-        try { head = await file.slice(0, 64 * 1024).text(); } catch (e) {}
-      }
-      const looksTg = /^\s*\{/.test(String(head).replace(/^\uFEFF/, '')) &&
-        /"messages"\s*:\s*\[/.test(head) &&
-        /"type"\s*:\s*"(personal_chat|private_group|private_supergroup|public_supergroup|private_channel|public_channel|bot_chat)"/.test(head) &&
-        !/"chats"\s*:\s*\{/.test(head) &&        /* 全账户导出走整文件解析 */
-        !/"mapping"\s*:/.test(head) &&           /* DeepSeek */
-        !/"chat_messages"\s*:/.test(head);       /* Claude */
-      const tg = looksTg
-        ? attempts.find(a => typeof a[3] === 'function')
-        : null;
+    /* Telegram 导出通常是最大的文件：先用 64KB 头判断格式，
+       命中就直接流式解析，不再把整个文件读成字符串 + JSON 树。 */
+    let head = '';
+    if (file && typeof file.slice === 'function') {
+      try { head = await file.slice(0, 64 * 1024).text(); } catch (e) {}
+    }
+    const looksTg = /^\s*\{/.test(String(head).replace(/^\uFEFF/, '')) &&
+      /"messages"\s*:\s*\[/.test(head) &&
+      /"type"\s*:\s*"(personal_chat|private_group|private_supergroup|public_supergroup|private_channel|public_channel|bot_chat)"/.test(head) &&
+      !/"chats"\s*:\s*\{/.test(head) &&        /* 全账户导出走整文件解析 */
+      !/"mapping"\s*:/.test(head) &&           /* DeepSeek */
+      !/"chat_messages"\s*:/.test(head);       /* Claude */
+    const tg = looksTg
+      ? attempts.find(a => typeof a[3] === 'function')
+      : null;
 
-      if (tg) {
-        try {
-          conversations = await tg[3](file, n =>
-            setBusyLabel('正在解析聊天记录… ' + n.toLocaleString() + ' 条'));
-          source = tg[0];
-          importFn = tg[2];
-        } catch (e) {
-          conversations = null;          /* 流式失败再退回整文件解析 */
-        }
+    if (tg) {
+      try {
+        conversations = await tg[3](file, n =>
+          setBusyLabel('正在解析聊天记录… ' + n.toLocaleString() + ' 条'));
+        source = tg[0];
+        importFn = tg[2];
+      } catch (e) {
+        conversations = null;          /* 流式失败再退回整文件解析 */
       }
+    }
 
-      if (!conversations) {
-        setBusyLabel('正在读取聊天记录');
-        const text = await file.text();
-        await nextFrame();
-        setBusyLabel('正在解析聊天记录');
+    if (!conversations) {
+      setBusyLabel('正在读取聊天记录');
+      const text = await file.text();
+      await nextFrame();
+      setBusyLabel('正在解析聊天记录');
+      const trimmedHead = text.slice(0, 64 * 1024).trimStart();
+      if (trimmedHead.startsWith('[') && /"message_count"\s*:/.test(trimmedHead)) {
         indexedEntries = detectDeepSeekIndex(text);
-        if (!indexedEntries) {
-          for (const [src, parseFn, imp] of attempts) {
+      }
+      if (!indexedEntries) {
+        const ordered = orderAttemptsByHint(text, attempts);
+        /* 仅在同步格式试探循环期间静音 console.warn，不跨 await 污染全局日志 */
+        const _warn = console.warn;
+        console.warn = () => {};
+        try {
+          for (const [src, parseFn, imp] of ordered) {
             try {
               conversations = parseFn(text, parseInfo);
               source = src;
@@ -1782,10 +2140,10 @@ export async function runImportFile(file, deps) {
               break;
             } catch (e) {}
           }
+        } finally {
+          console.warn = _warn;
         }
       }
-    } finally {
-      console.warn = _warn;
     }
   } finally {
     endBusy();
@@ -1828,8 +2186,19 @@ export async function runImportFile(file, deps) {
     return;
   }
 
+  /* QQ 单文件导入若 JSON 缺失 chatInfo.type，回退用文件名前缀（friend_ / group_）补齐类型 */
+  if (source === 'qq' && file && file.name) {
+    const fallbackKind = qqChatKindFromFileName(file.name);
+    if (fallbackKind) {
+      for (const c of conversations) {
+        if (c && !c.chatKind) c.chatKind = fallbackKind;
+      }
+    }
+  }
+
   /* ★ 一个文件里通常有多个对话：先让用户按标题挑要导入哪些。
      这些话题还没进库，所以用"外部列表"模式 + 搜索，不走话题树。 */
+  let askedQQGroup = false;
   if (!indexedMode && (conversations.length > 1 || USER_AGG_SOURCES.has(source))) {
     const { openTopicPicker } = await import('./ui-topicPicker.js');
     const picked = await pickConversations(openTopicPicker, conversations, source);
@@ -1837,10 +2206,22 @@ export async function runImportFile(file, deps) {
     if (!picked.indices.length) { ui.toast('没有选中任何话题'); return; }
     conversations = picked.indices.map(i => conversations[i]);
     aggregateUsers = picked.aggregate;
+    if (source === 'qq') {
+      groupByQQKind = !!picked.groupByQQKind;
+      askedQQGroup = true;
+    }
   }
 
-  const { ok, photoDir } = await showImportConfirmDialog(source, conversations.length, ui, fixedRoot);
+  const hasQQKind = source === 'qq' && conversations.some(c => c && (c.chatKind === 'private' || c.chatKind === 'group'));
+  const confirmRes = await showImportConfirmDialog(source, conversations.length, ui, fixedRoot, {
+    askQQGroup: source === 'qq' && !askedQQGroup && hasQQKind,
+    defaultQQGroup: true,
+  });
+  const { ok, photoDir } = confirmRes;
   if (!ok) return;
+  if (source === 'qq' && !askedQQGroup && hasQQKind) {
+    groupByQQKind = !!confirmRes.groupByQQKind;
+  }
 
   const hint = conversations.length === 1
     ? '把「' + conversations[0].title + '」导入到哪个话题下？'
@@ -1879,10 +2260,16 @@ export async function runImportFile(file, deps) {
          中间可以插入用户的保存、编辑等任务。 */
       beginBusy('正在导入聊天记录');
       try {
-        const created = await importFn(dirOf(parent), conversations, null, {
-          photoDir, step, stats, _usedTopicTimes: usedTopicTimes,
+        const touchedParents = new Set([parent]);
+        const created = await importConversationsIntoParent(parent, conversations, importFn, {
+          groupByQQKind,
+          photoDir,
+          step,
+          stats,
+          _usedTopicTimes: usedTopicTimes,
+          touchedParents,
         });
-        for (const n of created) { parent.children.push(n); nodes.push(n); }
+        for (const n of created) nodes.push(n);
         if (aggregateUsers) {
           const agg = buildUserMessageAggregate(conversations);
           if (agg) {
@@ -1899,11 +2286,15 @@ export async function runImportFile(file, deps) {
             stats.failures.push('所选主话题没有用户消息，未生成聚合话题');
           }
         }
-        const orderRes = await enqueue(() => writeOrder(parent));
-        if (!orderRes.ok) throw (orderRes.err || new Error('写入顺序文件失败'));
-        Store.rebuildIndex();
-        resetMeta();
+        for (const pNode of touchedParents) {
+          const orderRes = await enqueue(() => writeOrder(pNode));
+          if (!orderRes.ok) throw (orderRes.err || new Error('写入顺序文件失败'));
+        }
       } finally {
+        if (nodes.length) {
+          Store.rebuildIndex();
+          resetMeta();
+        }
         endBusy();
       }
       if (!nodes.length) throw new Error('导入任务完成，但没有任何话题被写入（详见控制台）');

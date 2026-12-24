@@ -21,6 +21,7 @@
  */
 
 import { Storage } from './storage.js';
+import { PLATFORM } from './platform.js';
 import { uid, esc } from './utils.js';
 import { Store } from './store.js';
 import { fmtStamp, localIdFromMs } from './format.js';
@@ -33,6 +34,7 @@ import { clearURLCacheFor, clearPendingForNode } from './image.js';
 import { enqueue } from './writer.js';
 import { toast, openModal, closeModal, confirmDialog } from './ui.js';
 import { clearMDCache } from './md.js';
+import { resetMeta } from './meta-row.js';
 import {
   findNode, findParent, walk, pathTitles, pOf, isDesc, subtreeIds,
 } from './tree-utils.js';
@@ -60,7 +62,12 @@ export function addNode(parentId, title) {
      先在内存里用 sanitize 后的名字，避免"内存显示 a/b、盘上是 a-b"，
      等 uniqueName 拿到唯一名后再把后缀补进 title。 */
   const baseTitle = sanitizeName(title);
-  const n = { id: uid(), title: baseTitle, entries: [], children: [], _pending: true };
+  const n = {
+    id: uid(), title: baseTitle, entries: [], children: [],
+    pinned: [], folds: [], _hasOldFile: false, _loadErrors: new Set(),
+    _entryFiles: [], _loadedFiles: new Set(), _allLoaded: true, _metaLoaded: true,
+    _lastAccessAt: Date.now(), silent: false, _entriesLoaded: true, _pending: true,
+  };
   p.children.push(n); Store.rebuildIndex();
   if (parentId !== '__root__') Store.collapsed.delete(pOf(p));
 
@@ -83,6 +90,8 @@ export function addNode(parentId, title) {
       const meta = { createdAt: fmtStamp(Date.now()), intro: '' };
       n.topicId = meta.createdAt;
       await atomicWriteText(n._dir, '_话题.json', JSON.stringify(meta, null, 2));
+      /* 写入 topicId 后同步 topicRefIndex，避免新建话题的 [[~tid#^bid]] 失效 */
+      Store.indexNode(n, p);
       ok = true;
     } finally {
       delete n._pending;
@@ -90,7 +99,12 @@ export function addNode(parentId, title) {
         const i = p.children.indexOf(n);
         if (i >= 0) p.children.splice(i, 1);
         Store.unindexNode(n);
-        renderTree();
+        if (Store.ui.selectedId === n.id) {
+          Store.ui.selectedId = null;
+          D.renderAll();
+        } else {
+          renderTree();
+        }
       }
     }
   });
@@ -127,16 +141,38 @@ export function renameNode(n, title) {
     let finalTitle = n._name || base;
     try {
       if (base !== n._name) {
-        const newName = await uniqueName(pdir, base);
+        const oldName = n._name;
+        const newName = await uniqueName(pdir, base, { ignoreName: oldName });
         finalTitle = newName;
-        const nd = await moveDir(n._dir, pdir, newName);
+        const caseOnly = oldName && newName.toLowerCase() === oldName.toLowerCase();
+        let nd;
+        if (!PLATFORM.isTauri && caseOnly) {
+          /* Web 大小写不敏感文件系统：两步经临时目录重命名，绝不能直接删旧名 */
+          const tmpName = await uniqueName(pdir, '.__szj_ren_' + Date.now());
+          const tmpDir = await moveDir(n._dir, pdir, tmpName);
+          await Storage.removeEntry(pdir, oldName, { recursive: true });
+          try {
+            nd = await moveDir(tmpDir, pdir, newName);
+          } catch (e2) {
+            try { await moveDir(tmpDir, pdir, oldName); } catch (_) {}
+            throw e2;
+          }
+          try { await Storage.removeEntry(pdir, tmpName, { recursive: true }); } catch (_) {}
+        } else {
+          nd = await moveDir(n._dir, pdir, newName);
+          /* Tauri 下 moveDir 已直接 rename 移走源目录，绝不能再按旧名删除
+             （大小写不敏感盘上会把刚改名的新目录整棵删掉）。 */
+          if (!PLATFORM.isTauri) {
+            try { await Storage.removeEntry(pdir, oldName, { recursive: true }); }
+            catch (e) { console.warn('[rename] 删旧目录失败（可忽略）:', e); }
+          }
+        }
         dirChanged = true;
-        try { await Storage.removeEntry(pdir, n._name, { recursive: true }); }
-        catch (e) { console.warn('[rename] 删旧目录失败（可忽略）:', e); }
         n._dir = nd; n._name = newName;
         n.title = finalTitle;   // 目录已经换了，title 必须同步（即使后面失败）
         await refreshHandles(n);
         clearURLCacheFor(n.id);
+        walk(n, c => clearURLCacheFor(c.id));
       }
       /* 重名时 uniqueName 会加后缀（"工作 2"），内存 title 必须跟着走，
          否则内存里的 pOf / findByPath / 引用回落路径都会和磁盘不一致。 */
@@ -145,7 +181,10 @@ export function renameNode(n, title) {
       await writeOrder(p);
     } catch (e) {
       /* 目录没动 → title 回滚；目录已动 → 盘上已经是新名字，title 保持新值 */
-      if (!dirChanged) n.title = oldTitle;
+      if (!dirChanged) {
+        n.title = oldTitle;
+        Store.touchData();
+      }
       D.renderAll();
       throw e;
     }
@@ -216,11 +255,14 @@ export function moveNode(id, targetId, pos) {
       if (newP !== oldP) {
         const npdir = dirOf(newP);
         const opdir = dirOf(oldP);
-        const newName = await uniqueName(npdir, n._name);
+        const oldName = n._name;
+        const newName = await uniqueName(npdir, oldName);
         const nd = await moveDir(n._dir, npdir, newName);
         dirMoved = true;
-        try { await Storage.removeEntry(opdir, n._name, { recursive: true }); }
-        catch (e) { console.warn('[move] 删旧目录失败（可忽略）:', e); }
+        if (!PLATFORM.isTauri) {
+          try { await Storage.removeEntry(opdir, oldName, { recursive: true }); }
+          catch (e) { console.warn('[move] 删旧目录失败（可忽略）:', e); }
+        }
         n._dir = nd; n._name = newName;
         /* 目标父话题下已有同名目录 → uniqueName 会加后缀。
            内存 title 必须同步，否则重扫后名字会突然变。 */
@@ -231,6 +273,7 @@ export function moveNode(id, targetId, pos) {
         }
         await refreshHandles(n);
         clearURLCacheFor(n.id);
+        walk(n, c => clearURLCacheFor(c.id));
       }
       await writeOrder(oldP);
       if (newP !== oldP) await writeOrder(newP);
@@ -241,6 +284,9 @@ export function moveNode(id, targetId, pos) {
     }
     if (titleChanged) {
       D.savePrefs();
+      D.renderAll();
+    } else if (dirMoved && (Store.ui.merged || subtreeIds(n).includes(Store.ui.selectedId))) {
+      /* ObjectURL 已被 clearURLCacheFor 释放，当前正在看该子树时需要重绘水合 */
       D.renderAll();
     }
   });
@@ -297,11 +343,13 @@ export async function deleteNode(id) {
 
       /* 目录已经进回收站 —— 删除在用户视角已经完成。
          下面两步失败都不再回滚：源目录删不掉最多留个副本；顺序文件重扫会重建。 */
-      try {
-        const pdir = dirOf(p);
-        await Storage.removeEntry(pdir, n._name, { recursive: true });
-      } catch (e) {
-        console.warn('[deleteNode] 删原目录失败（可忽略）:', e);
+      if (!PLATFORM.isTauri) {
+        try {
+          const pdir = dirOf(p);
+          await Storage.removeEntry(pdir, n._name, { recursive: true });
+        } catch (e) {
+          console.warn('[deleteNode] 删原目录失败（可忽略）:', e);
+        }
       }
       try {
         await writeOrder(p);
@@ -335,6 +383,13 @@ export async function deleteNode(id) {
     for (const c of node.children) dropTopicUiState(c);
   };
   dropTopicUiState(n);
+  if (Array.isArray(Store.ui.merged)) {
+    const gone = new Set(subtreeIds(n));
+    Store.ui.merged = Store.ui.merged.filter(x => !gone.has(x));
+    if (!Store.ui.merged.length) Store.ui.merged = null;
+  }
+  clearMDCache();
+  resetMeta();
 
   toast('已删除「' + n.title + '」');
   return true;

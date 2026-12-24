@@ -68,11 +68,13 @@ function isRealPath(s) {
   return typeof s === 'string' && s && !/^\(File not included/.test(s);
 }
 
-function photoLine(photo) {
-  const p = String(photo).replace(/\\/g, '/');
-  // 取文件名，空格换下划线，防止 Markdown 图片正则被截断
-  const name = p.split('/').pop().replace(/\s+/g, '_');
-  return '![](attachments/' + name + ')';
+/* 照片目标名：保留 @ / - / 中文等安全字符，去掉空格与括号防止破坏 Markdown 图片语法 */
+function safePhotoName(photo) {
+  const base = String(photo).replace(/\\/g, '/').split('/').pop() || 'photo';
+  return base
+    .replace(/[\\/:*?"<>|\s()\[\]]+/g, '_')
+    .replace(/_+\./g, '.')
+    .replace(/^_+|_+$/g, '') || 'photo';
 }
 
 function fileLine(m) {
@@ -114,9 +116,8 @@ function safeStickerName(src) {
 /* 贴纸：静态图用原文件，动画（tgs/webm）用 _thumb.jpg；两者都没有就退化成 emoji 块 */
 function stickerParts(m) {
   if (m.media_type !== 'sticker' && !m.sticker_emoji) return null;
-  const emoji = String(m.sticker_emoji || '贴纸').trim() || '贴纸';
+  const emoji = String(m.sticker_emoji || '贴纸').replace(/[\[\]]/g, '').trim() || '贴纸';
   const animated = /^(application\/x-tgsticker|video\/)/i.test(m.mime_type || '');
-  const isImage = /^image\//i.test(m.mime_type || '');
   const file = isRealPath(m.file) ? m.file : null;
   const thumb = isRealPath(m.thumbnail) ? m.thumbnail : null;
   const src = animated ? thumb : (file || thumb);
@@ -130,7 +131,7 @@ function stickerParts(m) {
     }
   }
   if (!src) return { line: ':::sticker ' + emoji + ':::' };
-  return { line: '![sticker:' + emoji + '](attachments/' + name + ')', src, name };
+  return { emoji, src, name };
 }
 
 /* Telegram 导出里"已注销 / 不可见"的发送者：
@@ -169,15 +170,22 @@ function buildUnit(unit, showSender, targetFor) {
 
     const st = stickerParts(m);
     if (st) {
-      parts.push(st.line);
       if (st.src) {
+        /* 先通过 targetFor 去重命名，再拼 Markdown，避免重名贴纸正文与实际写入文件名不一致 */
         const target = targetFor(st.src, st.name);
+        parts.push('![sticker:' + st.emoji + '](attachments/' + target + ')');
         if (!seen.has(target)) { seen.add(target); copies.push({ source: st.src, target }); }
+      } else {
+        parts.push(st.line);
       }
       continue;                       /* 贴纸不再走下面的 📎 文本 */
     }
 
-    if (isRealPath(m.photo)) parts.push(photoLine(m.photo));
+    if (isRealPath(m.photo)) {
+      const target = targetFor(m.photo, safePhotoName(m.photo));
+      parts.push('![](attachments/' + target + ')');
+      if (!seen.has(target)) { seen.add(target); copies.push({ source: m.photo, target }); }
+    }
     if (isRealPath(m.file_name)) parts.push(fileLine(m));
   }
   let body = parts.join('\n\n');
@@ -379,11 +387,11 @@ function jsonField(prefix, key, asNumber) {
   } catch (e) { return null; }
 }
 
-/* 从 buffer[0] 的 `{` 找到配对的 `}`（字符串内的括号不算）。
+/* 从 buffer[start] 的 `{` 找到配对的 `}`（字符串内的括号不算）。
    返回结束位置（不含），不完整返回 -1。 */
-function findObjectEnd(s) {
+function findObjectEnd(s, start = 0) {
   let depth = 0, inStr = false, esc = false;
-  for (let i = 0; i < s.length; i++) {
+  for (let i = start; i < s.length; i++) {
     const ch = s[i];
     if (inStr) {
       if (esc) { esc = false; continue; }
@@ -553,61 +561,76 @@ export async function parseTelegramStream(blob, onProgress) {
   const reader = blob.stream().getReader();
   const decoder = new TextDecoder('utf-8');
   let buf = '';
+  let pos = 0;
+  let flushed = false;
   let builder = null;
   let chat = null;
   let count = 0;
 
   async function readMore() {
+    if (pos > 0) { buf = buf.slice(pos); pos = 0; }
     const { value, done } = await reader.read();
-    if (done) return false;
+    if (done) {
+      if (!flushed) {
+        flushed = true;
+        const tail = decoder.decode();
+        if (tail) { buf += tail; return true; }
+      }
+      return false;
+    }
     buf += decoder.decode(value, { stream: true });
     return true;
   }
 
-  /* 1. 找到顶层 "messages": [ */
-  while (!builder) {
-    const hit = /"messages"\s*:\s*\[/.exec(buf);
-    if (hit) {
-      chat = {
-        name: jsonField(buf.slice(0, hit.index), 'name'),
-        id: jsonField(buf.slice(0, hit.index), 'id', true),
-      };
-      buf = buf.slice(hit.index + hit[0].length);
-      builder = createChatBuilder(chat);
-      break;
+  try {
+    /* 1. 找到顶层 "messages": [ */
+    while (!builder) {
+      const hit = /"messages"\s*:\s*\[/.exec(buf);
+      if (hit) {
+        chat = {
+          name: jsonField(buf.slice(0, hit.index), 'name'),
+          id: jsonField(buf.slice(0, hit.index), 'id', true),
+        };
+        buf = buf.slice(hit.index + hit[0].length);
+        pos = 0;
+        builder = createChatBuilder(chat);
+        break;
+      }
+      if (!(await readMore())) throw new Error('没有找到 messages 数组');
+      /* 防止把整个文件都读进来：正常 Telegram 头部只有几百字节 */
+      if (buf.length > 8 * 1024 * 1024) throw new Error('Telegram 头部异常长');
     }
-    if (!(await readMore())) throw new Error('没有找到 messages 数组');
-    /* 防止把整个文件都读进来：正常 Telegram 头部只有几百字节 */
-    if (buf.length > 8 * 1024 * 1024) throw new Error('Telegram 头部异常长');
+
+    /* 2. 逐个对象切 messages 数组（索引游标推进，避免逐字符 slice） */
+    for (;;) {
+      while (pos < buf.length && (buf[pos] === ',' || /\s/.test(buf[pos]))) pos++;
+      if (pos >= buf.length) {
+        if (!(await readMore())) break;
+        continue;
+      }
+      if (buf[pos] === ']') {               /* messages 数组结束 */
+        break;
+      }
+      if (buf[pos] !== '{') throw new Error('messages 里出现非对象元素');
+      const end = findObjectEnd(buf, pos);
+      if (end < 0) {
+        if (!(await readMore())) throw new Error('JSON 不完整');
+        continue;
+      }
+      const raw = buf.slice(pos, end);
+      pos = end;
+      if (pos > 65536) { buf = buf.slice(pos); pos = 0; }
+      let m;
+      try { m = JSON.parse(raw); }
+      catch (e) { throw new Error('单条消息 JSON 无效：' + e.message); }
+      builder.add(m);
+      count++;
+      if (onProgress && count % 500 === 0) onProgress(count);
+    }
+  } finally {
+    try { await reader.cancel(); } catch (e) {}
   }
 
-  /* 2. 逐个对象切 messages 数组 */
-  for (;;) {
-    while (buf.length && (buf[0] === ',' || /\s/.test(buf[0]))) buf = buf.slice(1);
-    if (!buf.length) {
-      if (!(await readMore())) break;
-      continue;
-    }
-    if (buf[0] === ']') {               /* messages 数组结束 */
-      break;
-    }
-    if (buf[0] !== '{') throw new Error('messages 里出现非对象元素');
-    const end = findObjectEnd(buf);
-    if (end < 0) {
-      if (!(await readMore())) throw new Error('JSON 不完整');
-      continue;
-    }
-    const raw = buf.slice(0, end);
-    buf = buf.slice(end);
-    let m;
-    try { m = JSON.parse(raw); }
-    catch (e) { throw new Error('单条消息 JSON 无效：' + e.message); }
-    builder.add(m);
-    count++;
-    if (onProgress && count % 500 === 0) onProgress(count);
-  }
-
-  try { await reader.cancel(); } catch (e) {}
   const conv = builder.finish();
   if (!conv) throw new Error('文件里没有任何有效的对话');
   return [conv];

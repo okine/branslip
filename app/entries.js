@@ -23,11 +23,15 @@
  */
 
 import { $, esc, PAGING } from './utils.js';
+import { PLATFORM } from './platform.js';
 import { Store } from './store.js';
 import { parseSenderPrefix } from './md.js';
 import { Mutate } from './mutate.js';
 import { hydrateImages, resetImgObserver } from './image.js';
-import { unloadSilentTopic } from './loader.js';
+import {
+  unloadSilentTopic, loadSilentTopic,
+  hasOlderMonths, hasNewerMonths, loadOlderMonth, loadNewerMonth, loadSpecificMonth,
+} from './loader.js';
 import { waitForIdle } from './writer.js';
 import { toast, openMenuAt } from './ui.js';
 import {
@@ -47,7 +51,7 @@ import {
 import {
   renderPins, toggleEntryPin, rebuildPinRowMap, syncPinCursorFromScroll, wirePins,
 } from './pins.js';
-import { updateDateJump } from './entries-date.js';
+import { updateDateJump, measureDateInfo, applyDateJump } from './entries-date.js';
 import './ref-preview.js';
 import {
   addGlobalMetaFor,
@@ -64,6 +68,8 @@ import {
   setDirectWindow,
   isDirectWindow,
   updateScrollBtn,
+  measureScrollBtn,
+  applyScrollBtn,
   jumpToRow, 
   wireEntriesJump,
 } from './entries-jump.js';
@@ -123,17 +129,15 @@ export function activateAltEntry(eid) {
   return true;
 }
 
-/* 静默话题：只有用户明确点“加载记录”才读盘；启动和搜索都不碰它。 */
+/* 静默话题：只有用户明确点“加载记录”才读盘（按月懒加载，超大群也不卡死）。 */
 function loadSilentNow(n) {
   if (!n || n._entriesLoaded || n._silentLoading) return;
   n._silentLoading = true;
   const btn = document.querySelector('#silentLoad');
   if (btn) { btn.disabled = true; btn.textContent = '正在加载…'; }
-  import('./loader.js')
-    .then(({ loadSilentTopic }) => loadSilentTopic(n))
+  loadSilentTopic(n)
     .then(() => {
       n._silentLoading = false;
-      Store.rebuildIndex();
       resetMeta();
       updateTopCount();
       if (Store.ui.selectedId === n.id) renderEntries();
@@ -168,12 +172,11 @@ async function unloadNow() {
   }
   for (const e of n.entries) Store.ui.altIndex.delete(e.id);
   const removed = unloadSilentTopic(n);
-  Store.rebuildIndex();
   resetMeta();
   updateTopCount();
   renderEntries();
   updateUnloadBtn();
-  toast('已取消加载，移除 ' + removed + ' 条静默记录');
+  toast('已取消加载，释放 ' + removed + ' 条已载入记录');
 }
 
 export function renderEntries() {
@@ -215,11 +218,22 @@ export function renderEntries() {
     renderPins();
     return;
   }
+  if (!n._entriesLoaded && n._dir && Array.isArray(n._entryFiles) && n._entryFiles.length > 0) {
+    rebuildPinRowMap();
+    box.className = '';
+    box.innerHTML = '<div class="empty"><div class="q">“</div><h3>正在读取「' + esc(n.title) + '」</h3>' +
+      '<p>正在按月加载最新记录，请稍候…</p></div>';
+    renderPins();
+    return;
+  }
   if (!n.entries.length ) {
     rebuildPinRowMap();
     box.className = '';
+    const sendHint = PLATFORM.isAndroid
+      ? '在下方输入框写下第一条记录，点击发送按钮即可。'
+      : '在下方输入框写下第一条记录，按下 <kbd>Enter</kbd> 即可。';
     box.innerHTML = '<div class="empty"><div class="q">“</div><h3>「' + esc(n.title) + '」还是空白的</h3>' +
-      '<p>在下方输入框写下第一条记录，按下 <kbd>Enter</kbd> 即可。<br>也可以直接粘贴或拖入图片，或在左侧继续细分子话题。</p></div>';
+      '<p>' + sendHint + '<br>也可以直接粘贴或拖入图片，或在左侧继续细分子话题。</p></div>';
     renderPins(); 
     return;
   }
@@ -272,8 +286,12 @@ export function renderEntries() {
     }
   }
 
-  if (start > 0) {
-    h = '<div class="load-earlier" id="loadEarlier">向上滚动加载更早的记录 · 还有 ' + start + ' 条</div>' + h;
+  const moreOlder = hasOlderMonths(n);
+  if (start > 0 || moreOlder) {
+    const label = start > 0
+      ? '向上滚动加载更早的记录 · 还有 ' + start + ' 条' + (moreOlder ? '（及更早月份）' : '')
+      : '向上滚动加载更早月份的记录…';
+    h = '<div class="load-earlier" id="loadEarlier">' + label + '</div>' + h;
   }
 
   box.className = firstMain ? 'stagger' : '';
@@ -382,15 +400,21 @@ function renderEntriesAround(n, targetId) {
     }
   }
 
+  const moreOlder = hasOlderMonths(n);
+  const moreNewer = hasNewerMonths(n);
   let head = '';
-  if (start > 0) {
-    head = '<div class="load-earlier" id="loadEarlier">向上滚动加载更早的记录 · 还有 ' +
-      start + ' 条</div>';
+  if (start > 0 || moreOlder) {
+    const label = start > 0
+      ? '向上滚动加载更早的记录 · 还有 ' + start + ' 条' + (moreOlder ? '（及更早月份）' : '')
+      : '向上滚动加载更早月份的记录…';
+    head = '<div class="load-earlier" id="loadEarlier">' + label + '</div>';
   }
   let tail = '';
-  if (end < total) {
-    tail = '<div class="load-earlier" id="loadLater">向下滚动加载更新的记录 · 还有 ' +
-      (total - end) + ' 条</div>';
+  if (end < total || moreNewer) {
+    const label = end < total
+      ? '向下滚动加载更新的记录 · 还有 ' + (total - end) + ' 条' + (moreNewer ? '（及更新月份）' : '')
+      : '向下滚动加载更新月份的记录…';
+    tail = '<div class="load-earlier" id="loadLater">' + label + '</div>';
   }
 
   box.className = '';
@@ -429,7 +453,16 @@ function renderEntriesAround(n, targetId) {
 
 export function updateTopCount() {
   const n = findNode(Store.ui.selectedId);
-  if (n) $('#topCount').textContent = n.entries.length + ' 条记录';
+  const el = $('#topCount');
+  if (!n || !el) return;
+  if (n.silent && !n._entriesLoaded) {
+    const mCnt = Array.isArray(n._entryFiles) ? n._entryFiles.length : 0;
+    el.textContent = mCnt ? ('静默 · ' + mCnt + ' 个月') : '静默话题';
+  } else if (n._allLoaded === false && Array.isArray(n._entryFiles) && n._entryFiles.length) {
+    el.textContent = '已加载 ' + n.entries.length + ' 条 / ' + n._entryFiles.length + ' 个月';
+  } else {
+    el.textContent = n.entries.length + ' 条记录';
+  }
 }
 
 export function appendEntry(n, e) {
@@ -477,8 +510,16 @@ export function removeEntryRow(eid, n) {
   const box = $('#entries');
   const row = box.querySelector('.entry-row[data-eid="' + eid + '"]');
   if (!row) { renderEntries(); return; }
+  /* 变体组行被删时整行重绘，避免误删其余兄弟版本或漏更新页码 */
+  if (row.classList.contains('alt-row')) {
+    renderEntries();
+    return;
+  }
   const dk = row.dataset.day;
   row.remove();
+  if (Store.ui.loadedEnd > Store.ui.loadedStart) {
+    Store.ui.loadedEnd--;
+  }
   if (!box.querySelector('.entry-row[data-day="' + dk + '"]')) {
     const chip = box.querySelector('.day-chip[data-day="' + dk + '"]');
     if (chip) chip.remove();
@@ -558,6 +599,7 @@ $('#entries').addEventListener('dblclick', e => {
     '.meta-row, .tools, .fold-ctrl, .md-mirror, .md-quote.collapsible, .relevance-head'
   )) return;
   if (e.target.closest('img.eimg')) return;
+  if (e.target.closest('.sticker-stub')) return;
   if (e.target.closest('a')) return;
   if (e.target.closest('.md-pre-copy')) return;
   if (Store.ui.editingEntry) return;
@@ -571,15 +613,20 @@ $('#entries').addEventListener('dblclick', e => {
 });
 
 $('#entriesScroll').addEventListener('scroll', () => {
+  const sc = $('#entriesScroll');
   if (Store.ui.selectedId && !Store.ui.merged) {
-    rememberScroll(Store.ui.selectedId, $('#entriesScroll').scrollTop);
+    rememberScroll(Store.ui.selectedId, sc.scrollTop);
   }
   if (dateJumpRaf) return;
   dateJumpRaf = requestAnimationFrame(() => {
     dateJumpRaf = null;
-    updateDateJump();
-    updateScrollBtn();
-    syncPinCursorFromScroll();
+    /* 批量读布局 → 批量写 DOM，避免单帧多次强制回流 */
+    const scRect = sc.getBoundingClientRect();
+    const dateInfo = measureDateInfo(scRect);
+    const btnState = measureScrollBtn(sc, scRect);
+    applyDateJump(dateInfo);
+    applyScrollBtn(btnState);
+    syncPinCursorFromScroll(scRect);
   });
 }, { passive: true });
 
@@ -612,4 +659,26 @@ wireOps({
   renderAll: (...a) => D.renderAll(...a),  // 转发 app 注入
   select: (...a) => D.select(...a),
 });
-wireEntriesJump({ renderEntries, showAround: renderEntriesAround, activateAlt: activateAltEntry });
+wireEntriesJump({
+  renderEntries,
+  showAround: renderEntriesAround,
+  activateAlt: activateAltEntry,
+  onSliceLoaded: rebuildPinRowMap,
+  hasOlderMonths,
+  hasNewerMonths,
+  loadOlderMonth: async n => {
+    const r = await loadOlderMonth(n);
+    if (r && r.added > 0) { resetMeta(); updateTopCount(); }
+    return r;
+  },
+  loadNewerMonth: async n => {
+    const r = await loadNewerMonth(n);
+    if (r && r.added > 0) { resetMeta(); updateTopCount(); }
+    return r;
+  },
+  ensureMonthForKey: async (n, mk, withNeighbors) => {
+    const r = await loadSpecificMonth(n, mk, withNeighbors);
+    if (r && r.added > 0) { resetMeta(); updateTopCount(); }
+    return r;
+  },
+});

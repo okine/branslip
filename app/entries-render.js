@@ -40,13 +40,27 @@ export function clearLastAdded() { lastAdded = null; }
  * ============================================================ */
 
 
-/* 渲染 entry 正文（图 + 文本）。3 处调用点共用。
+/* 渲染 entry 正文（图 + 贴纸占位 + 文本）。3 处调用点共用。
+   贴纸不自动水合：未加载时只显示 emoji + 下载小图标，点击后才读取图片文件。
    返回 { html, hasImg } —— hasImg 用于给 .entry 加 .has-img 类。 */
 export function renderEntryBody(e) {
   return renderTextParts(
     e.text,
-    p => '<img class="eimg" data-src="' + esc(p.img) +
-         '" alt="' + esc(p.alt || '') + '">',
+    p => {
+      const alt = String(p.alt || '');
+      if (alt.startsWith('sticker:')) {
+        const emoji = alt.slice('sticker:'.length).trim() || '贴纸';
+        return '<button type="button" class="sticker-stub"' +
+          ' data-sticker-src="' + esc(p.img) + '"' +
+          ' data-sticker-alt="' + esc(alt) + '"' +
+          ' title="点击加载贴纸" aria-label="点击加载贴纸">' +
+          '<span class="sticker-emoji">' + esc(emoji) + '</span>' +
+          '<span class="sticker-dl" aria-hidden="true">' + I.download + '</span>' +
+        '</button>';
+      }
+      return '<img class="eimg" data-src="' + esc(p.img) +
+        '" alt="' + esc(alt) + '">';
+    },
     t => '<span class="etext">' + renderMDCached(t) + '</span>'
   );
 }

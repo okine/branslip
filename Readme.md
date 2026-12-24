@@ -1,7 +1,7 @@
 # 时枝笺 · BRANSLIP
-> 一个在浏览器运行的本地 Markdown 记录本 · v10.3.5。
+> 一个本地优先、纯文本 Markdown 存储的聊天式记录本 · v10.6.5。
+> 支持浏览器网页版（Chrome / Edge）、Windows 桌面版与 Android 客户端。
 > 多级话题、时间戳、聊天式气泡；数据以纯文本存在你选的文件夹里。
->一个聊天式的、本地优先的、纯文本存储的记录本。
 
 ---
 
@@ -31,6 +31,7 @@
 - 聊天式气泡，右侧发出、左侧回复（对谈模式）
 - 每条记录带秒级时间戳，可编辑、可删除、可置顶
 - 一次性选中连续多段消息 → 折叠成一条
+- 支持**静默话题**（启动和搜索时跳过加载，按需手动加载记录）
 
 ### 存储
 - 数据存本地文件夹，使用 File System Access API，**无上传、无同步、无需联网**
@@ -66,10 +67,11 @@
 
 ### 导入导出
 - 导入对话记录（自动识别格式）：
-  - **DeepSeek** `conversations.json`
+  - **DeepSeek** `conversations.json` / 导出目录索引
   - **Claude** `conversations.json`
   - **Qwen** `chat.json`
-  - **Telegram** `result.json`
+  - **Telegram** `result.json`（支持大文件流式解析）
+  - **QQ** `QQChatExporter` JSON（支持单文件与目录批量导入）
   - 保留原时间戳、时区；对话分支自动变为子话题
 - 导出整个文件夹为 ZIP
 
@@ -125,17 +127,17 @@
 
 ## 快速开始
 
-### 本地
+### 本地（网页版）
 
-可以启动一个本地服务器：
+网页版静态文件位于 `app/` 目录，启动一个本地静态服务器即可运行：
 
 ```bash
-# 任选一种
-python -m http.server 8000
-npx serve -p 8000
+# 任选一种（在仓库根目录执行）
+python -m http.server 8000 -d app
+npx serve app -p 8000
 ```
 
-或者用 VS Code 的 **Live Server** 扩展，右键在浏览器中打开。
+或者用 VS Code 的 **Live Server** 扩展打开 `app/index.html`。
 
 然后浏览器访问 `http://localhost:8000/`，点"选择存储文件夹"选一个空文件夹开始。
 
@@ -207,14 +209,68 @@ npm test
 - **`marked`** — Markdown 渲染
 - **`KaTeX`** — 数学公式
 
-两者都本地 vendor（`vendor/`），**不依赖 npm 安装**，不依赖构建工具。
+两者均已本地保存在 `app/vendor/`，**仅运行网页版不依赖 npm 安装和构建工具**。桌面版与 Android 客户端通过 **Tauri v2** 打包，需按下方步骤安装构建依赖。
 
 ---
 
+### 从源码构建桌面版（Windows `.exe`）与 Android（`.apk`）
 
+#### 1. 共同前置条件
 
+1. 安装 **Node.js**（推荐 LTS 版本）与 **Rust**（通过 [rustup](https://rustup.rs/) 安装）。
+2. 在仓库根目录安装前端构建工具链（`@tauri-apps/cli`）：
 
-- 现在可使用tauri命令构建apk和exe
+```bash
+npm install
+```
+
+#### 2. 构建 Windows 桌面版（`.exe`）
+
+- 额外需要：Windows 下的 **Visual Studio C++ 生成工具（MSVC）**，以及 **WebView2 Runtime**（Windows 10/11 通常已内置）。
+- 开发预览：
+
+```bash
+npx tauri dev
+```
+
+- 构建正式安装包：
+
+```bash
+npx tauri build
+```
+
+- 构建产物位置：
+  - **NSIS 安装包**：`src-tauri/target/release/bundle/nsis/时枝笺_10.6.5_x64-setup.exe`
+  - **独立主程序**：`src-tauri/target/release/shizhijian.exe`（免安装单文件，可直接复制并重命名为 `时枝笺.exe` 使用）
+
+#### 3. 构建 Android 客户端（`.apk`）
+
+- 额外需要：
+  1. **JDK 17+** 与 **Android Studio**（通过 SDK Manager 安装 Android SDK、Build-Tools、Platform-Tools 与 NDK）。
+  2. 配置环境变量：`JAVA_HOME`、`ANDROID_HOME`、`NDK_HOME`（指向具体 NDK 版本目录）。
+  3. 添加 Rust 的 Android 编译目标：
+
+```bash
+rustup target add aarch64-linux-android armv7-linux-androideabi i686-linux-android x86_64-linux-android
+```
+
+- **注意**：仓库中的 `src-tauri/gen/android/` 已包含本项目定制的权限桥（所有文件访问）、输入法适配与硬件返回键逻辑，**直接构建即可，不要重新执行 `tauri android init` 覆盖它**。
+- 构建 APK：
+
+```bash
+# 构建全架构通用 release APK
+npm run android:build
+
+# 若只需 64 位真机包（构建更快），可直接指定 arm64：
+npx tauri android build --apk --target aarch64
+```
+
+- 构建产物位置：
+  - `src-tauri/gen/android/app/build/outputs/apk/universal/release/`（或对应架构目录下的 `.apk`）
+- **签名说明**：当前 [build.gradle.kts](src-tauri/gen/android/app/build.gradle.kts) 默认使用 debug keystore 为 release 包签名，方便个人自用直接安装；如需上架分发，请自行配置 `signingConfigs.release`。
+
+---
+
 ## 关于未来的开发和维护计划
 **现在是最小可行版本、计划完善的：**
 - 时之间（区间 + 时间点的编辑交互）

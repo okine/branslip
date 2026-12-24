@@ -17,13 +17,14 @@ import { $, esc, countLabel, uid } from './utils.js';
 import { I } from './icons.js';
 import { Store } from './store.js';
 import { Mutate } from './mutate.js';
-import { fmtStamp, topicRefIdFromStamp } from './format.js';
-import { stripImages, stripQuoteHeader } from './md.js';
+import { fmtStamp, topicRefIdFromStamp, stampForWrite, dayKeyOfEntry, monthKey } from './format.js';
+import { stripImages, stripQuoteHeader, splitByImage, invalidateMDCache } from './md.js';
 import { writePins, persistMonthOf } from './io.js';
+import { loadSpecificMonth } from './loader.js';
 import { enqueue } from './writer.js';
 import { toast, openFullPage } from './ui.js';
 import { replaceMetaRow } from './meta-row.js';
-import { renderEntryBody } from './entries-render.js';
+import { renderEntryBody, entryBlockHTML } from './entries-render.js';
 import { hydrateIn } from './image.js';
 import { scrollIntoViewIn, flashEl, captureViewportAnchor, restoreViewportAnchor } from './scroll-utils.js';
 import { jumpToRow } from './entries-jump.js';
@@ -33,13 +34,20 @@ let _lastPinSig = null;
 let suppressPinSyncUntil = 0;
 let pinRowMap = new Map();
 
-/* 建表 —— 只在 DOM 结构变动后调用 */
+/* 建表 —— 只存当前话题的已置顶行，不再全表 querySelectorAll 存所有行 */
 export function rebuildPinRowMap() {
   pinRowMap = new Map();
+  if (Store.ui.merged) return;
+  const n = findNode(Store.ui.selectedId);
+  if (!n || !Array.isArray(n.pinned) || !n.pinned.length) return;
   const box = document.getElementById('entries');
   if (!box) return;
-  for (const row of box.querySelectorAll('.entry-row')) {
-    if (row.dataset.eid) pinRowMap.set(row.dataset.eid, row);
+  const pinIds = new Set(Mutate.pinnedEntries(n).map(e => e.id));
+  if (!pinIds.size) return;
+  for (const el of box.children) {
+    if (el.classList && el.classList.contains('entry-row') && el.dataset && pinIds.has(el.dataset.eid)) {
+      pinRowMap.set(el.dataset.eid, el);
+    }
   }
 }
 
@@ -112,21 +120,40 @@ function appendPinLog(n, e, action) {
     id: uid(), text, createdAt: at,
     edited: false, editedAt: null,
   });
+  /* 冻结 _writeStamp 并同步 blockIndex，保证删除/恢复与跨时区 blockId 稳定 */
+  const oldBid = Mutate.entryBlockId(r.entry);
   r.entry._tzOffset = -new Date().getTimezoneOffset();
-  enqueue(() => persistMonthOf(n, r.entry.createdAt));
+  r.entry._writeStamp = stampForWrite(r.entry);
+  Store.reindexEntry(r.entry, n, oldBid);
+  enqueue(() => persistMonthOf(n, r.entry));
 
+  const removedIds = [];
   const logs = n.entries
     .filter(x => String(x.text).startsWith(':::pin') &&
       pinLogTarget(x.text) === blockId &&
       pinLogAction(x.text) === action)
     .sort((a, b) => a.createdAt - b.createdAt);
+  const viewingThis = Store.ui.selectedId === n.id && !Store.ui.merged;
   if (logs.length > 2) {
     for (const old of logs.slice(1, -1)) {
+      const oldIdx = n.entries.indexOf(old);
+      for (const p of splitByImage(old.text)) {
+        if (p.t && p.t.trim()) invalidateMDCache(p.t);
+      }
       Store.removeEntry(n, old.id);
-      enqueue(() => persistMonthOf(n, old.createdAt));
+      removedIds.push(old.id);
+      if (viewingThis && oldIdx >= 0) {
+        if (oldIdx < Store.ui.loadedStart) {
+          Store.ui.loadedStart = Math.max(0, Store.ui.loadedStart - 1);
+          Store.ui.loadedEnd = Math.max(Store.ui.loadedStart, Store.ui.loadedEnd - 1);
+        } else if (oldIdx < Store.ui.loadedEnd) {
+          Store.ui.loadedEnd = Math.max(Store.ui.loadedStart, Store.ui.loadedEnd - 1);
+        }
+      }
+      enqueue(() => persistMonthOf(n, old));
     }
   }
-  D.renderAll();
+  return { added: r.entry, removedIds };
 }
 
 export function renderPins() {
@@ -136,6 +163,28 @@ export function renderPins() {
 
   const n = findNode(Store.ui.selectedId);
   const list = n ? Mutate.pinnedEntries(n) : [];
+
+  /* 守卫 3：话题部分加载且存在未加载月份的置顶记录 → 按 pinMs 精确懒加载对应月份 */
+  if (n && n._entriesLoaded && n._allLoaded === false &&
+      Array.isArray(n.pinned) && n.pinned.length > list.length &&
+      !n._pinMonthsLoading) {
+    const loadedMs = new Set(list.map(e => e.createdAt));
+    const missingMonths = [...new Set(
+      n.pinned.filter(ms => !loadedMs.has(ms)).map(ms => monthKey(ms)).filter(Boolean)
+    )];
+    if (missingMonths.length) {
+      n._pinMonthsLoading = true;
+      Promise.all(missingMonths.map(mk => loadSpecificMonth(n, mk, true)))
+        .then(results => {
+          if (results.some(r => r && r.added > 0) && Store.ui.selectedId === n.id) {
+            renderPins();
+            rebuildPinRowMap();
+          }
+        })
+        .catch(() => {})
+        .finally(() => { n._pinMonthsLoading = false; });
+    }
+  }
 
   if (!list.length) {
     _lastPinSig = null;
@@ -173,29 +222,60 @@ export function toggleEntryPin(n, e) {
   const sc = $('#entriesScroll');
   const box = $('#entries');
   const anchor = captureViewportAnchor(box);
+  const viewingThis = Store.ui.selectedId === n.id && !Store.ui.merged;
+  const atBottom = viewingThis && Store.ui.loadedEnd >= n.entries.length;
 
   const nowPinned = Mutate.togglePin(n, e);
   toast(nowPinned ? '已置顶，右栏顶部可查看' : '已取消置顶');
   enqueue(() => writePins(n));
-  appendPinLog(n, e, nowPinned ? 'pin' : 'unpin');
+  const logRes = appendPinLog(n, e, nowPinned ? 'pin' : 'unpin');
 
+  /* 只局部移除被裁掉的旧日志行、按需追加新日志行并更新被操作行 meta 与计数，
+     不再整页 D.renderAll() 冲掉用户的向上分页窗口和滚动锚点。 */
+  if (box && logRes && logRes.removedIds.length) {
+    for (const rid of logRes.removedIds) {
+      const oldRow = box.querySelector('.entry-row[data-eid="' + rid + '"]');
+      if (oldRow) {
+        const dk = oldRow.dataset.day;
+        oldRow.remove();
+        if (dk && !box.querySelector('.entry-row[data-day="' + dk + '"]')) {
+          const chip = box.querySelector('.day-chip[data-day="' + dk + '"]');
+          if (chip) chip.remove();
+        }
+      }
+    }
+  }
+  if (box && atBottom && logRes && logRes.added) {
+    const prev = n.entries[n.entries.length - 2];
+    const showDay = !prev || dayKeyOfEntry(prev) !== dayKeyOfEntry(logRes.added);
+    const html = entryBlockHTML(logRes.added, n.entries.length - 1, n, showDay);
+    const later = box.querySelector('#loadLater');
+    if (later) later.insertAdjacentHTML('beforebegin', html);
+    else box.insertAdjacentHTML('beforeend', html);
+    Store.ui.loadedEnd = n.entries.length;
+  }
   const row = document.querySelector('#entries .entry-row[data-eid="' + e.id + '"]');
   if (row) replaceMetaRow(row, e, n);
+  const topCnt = $('#topCount');
+  if (topCnt && viewingThis) {
+    topCnt.textContent = n.entries.length + ' 条记录';
+  }
   renderPins();
+  rebuildPinRowMap();
   restoreViewportAnchor(sc, anchor);
 }
 
-export function syncPinCursorFromScroll() {
+export function syncPinCursorFromScroll(preScRect) {
   if (Store.ui.merged) return;
   if (Date.now() < suppressPinSyncUntil) return;
   const n = findNode(Store.ui.selectedId);
-  if (!n) return;
+  if (!n || !Array.isArray(n.pinned) || !n.pinned.length) return;
   const list = Mutate.pinnedEntries(n);
   if (!list.length) return;
 
   const sc = $('#entriesScroll');
   if (!sc) return;
-  const scRect = sc.getBoundingClientRect();
+  const scRect = preScRect || sc.getBoundingClientRect();
   const refY = scRect.bottom - 4;   // 底部基准线：稍微往上一点
 
   let best = -1, bestTop = -Infinity;

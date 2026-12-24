@@ -89,10 +89,42 @@ export async function atomicWriteText(dir, name, text) {
  */
 export async function recoverTempFiles(dir) {
   if (!dir) return 0;
-  if (PLATFORM.isTauri) return 0;
 
   let recovered = 0;
   const items = await Storage.listEntries(dir);
+
+  /* Tauri 下 write_text 使用原位原子 rename，一般无残留；
+     但旧版本或异常中断若留下 .tmp：正式文件缺失且 .tmp 内容合法时予以恢复，
+     正式文件完好时清理残留 .tmp。 */
+  if (PLATFORM.isTauri) {
+    for (const { name, kind } of items) {
+      if (kind !== 'file' || !name.endsWith('.tmp')) continue;
+      const finalName = name.slice(0, -4);
+      try {
+        const hasFinal = await Storage.exists(dir, finalName);
+        if (hasFinal === 'file') {
+          await Storage.removeEntry(dir, name);
+          continue;
+        }
+        const tmpText = await Storage.readText(dir, name);
+        if (!tmpText) {
+          await Storage.removeEntry(dir, name);
+          continue;
+        }
+        const clean = tmpText.endsWith(TMP_TRAILER)
+          ? tmpText.slice(0, -TMP_TRAILER.length)
+          : tmpText;
+        if (finalName.endsWith('.json')) JSON.parse(clean);
+        await Storage.writeText(dir, finalName, clean);
+        await Storage.removeEntry(dir, name);
+        recovered++;
+        console.log('[recover:tauri] 已恢复', finalName);
+      } catch (e) {
+        console.warn('[recover:tauri] 跳过损坏的', name, e);
+      }
+    }
+    return recovered;
+  }
 
   for (const { name, kind } of items) {
     if (kind !== 'file' || !name.endsWith('.tmp')) continue;

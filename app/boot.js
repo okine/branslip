@@ -133,7 +133,7 @@ async function connectInner(h) {
     Store.setDir(h);
     try { localStorage.setItem('shizhijian.dir', h); } catch (e) {}
 
-    Store.root.children = await scanChildren(h);
+    Store.root.children = await scanChildren(h, { lazy: true });
     Store.rebuildIndex();
     clearRuntimeCaches();
     resetMeta();
@@ -167,7 +167,7 @@ async function connectInner(h) {
   await recoverTempFiles(h);
   Store.setDir(h);
   try { await idbSet('dir', h); } catch (e) {}
-  Store.root.children = await scanChildren(h);
+  Store.root.children = await scanChildren(h, { lazy: true });
   Store.rebuildIndex();
   clearRuntimeCaches();
   resetMeta();

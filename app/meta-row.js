@@ -75,11 +75,15 @@ export function scanEntryRefs(text) {
   const out = { reply: [], relevance: [], mirror: [], alt: [] };
   if (!text) return out;
 
+  /* 置顶/取消置顶日志块 :::pin … ::: 里的引用不计入回复/关联/镜像计数。 */
+  const PIN_BLOCK = /^[ \t]*:::pin\b[^\n]*\r?\n[\s\S]*?\r?\n[ \t]*:::[ \t]*$/gm;
+  let scan = String(text).replace(PIN_BLOCK, '');
+
   /* 变体头：↻ [[~tid#^bid]] —— 单独一类，不能算进"回复"计数。
      用全局正则把任意行首的 ↻ 头整行摘掉（容忍前导空格），
      否则一旦头不在第 0 个字符，就会被 RE_REF 当成回复引用。 */
   const ALT_LINE = /^[ \t]*↻\s*\[\[([^\]]+)#\^([^\]]+)\]\][^\n]*$/gm;
-  let scan = text.replace(ALT_LINE, (m, tid, bid) => {
+  scan = scan.replace(ALT_LINE, (m, tid, bid) => {
     out.alt.push(bid);
     return '';
   });

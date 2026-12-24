@@ -18,8 +18,9 @@ import { toast, makeEscapable, wireOutsideClose } from './ui.js';
 import { openCalendarPicker } from './calendar.js';
 import { openTimelinePanel } from './timeline.js';
 import { readTimeline } from './io.js';
+import { monthKeyFromFile, loadSpecificMonth } from './loader.js';
 import { jumpToRow } from './entries-jump.js';
-import { dayKey, dayKeyNum, fmtDay, fmtDayOfEntry, fmtTimeOfEntry, dayKeyOfEntry } from './format.js';
+import { dayKey, dayKeyNum, fmtDay, fmtDayOfEntry, fmtTimeOfEntry, dayKeyOfEntry, monthFileName } from './format.js';
 import { isReplyMessage, parseAltHeader, stripQuoteHeader, stripImages } from './md.js';
 
 let dateJumpTimer = null;
@@ -27,12 +28,12 @@ let dateMenuClose = null;
 
 /* ---------- 滚动时同步 chip ---------- */
 
-function currentMidDay() {
+function currentMidDay(preScRect) {
   const sc = $('#entriesScroll');
   if (!sc) return null;
   const chips = [...sc.querySelectorAll('.day-chip[data-day]')];
   if (!chips.length) return null;
-  const scRect = sc.getBoundingClientRect();
+  const scRect = preScRect || sc.getBoundingClientRect();
   const midY = scRect.top + scRect.height / 2;
   let cur = chips[0];
   for (const c of chips) {
@@ -45,12 +46,12 @@ function currentMidDay() {
 /* 视口里"最新"的一条记录（按记录顺序取最靠下的可见行）。
    日期 chip 以前依赖 day-chip，只有日期变化处才有，所以同一天内滚动
    常常看不到；这里直接读可见行，任何滚动都能给出当前日期。 */
-function latestVisibleEntry() {
+function latestVisibleEntry(preScRect) {
   const sc = $('#entriesScroll');
   if (!sc) return null;
   const rows = sc.querySelectorAll('.entry-row[data-eid]');
   if (!rows.length) return null;
-  const scRect = sc.getBoundingClientRect();
+  const scRect = preScRect || sc.getBoundingClientRect();
   let latest = null;
   for (const row of rows) {
     const r = row.getBoundingClientRect();
@@ -62,26 +63,33 @@ function latestVisibleEntry() {
   return latest;
 }
 
-function currentDateInfo() {
-  const e = latestVisibleEntry();
+function currentDateInfo(preScRect) {
+  const e = latestVisibleEntry(preScRect);
   if (e) {
     return { day: dayKeyOfEntry(e), text: fmtDay(e.createdAt) };
   }
   /* 兜底：没有可见行时（空列表/加载中）仍按日期分隔条定位 */
-  const chip = currentMidDay();
+  const chip = currentMidDay(preScRect);
   if (chip) return { day: chip.dataset.day, text: chip.textContent };
   return null;
 }
 
-export function updateDateJump() {
+export function measureDateInfo(preScRect) {
+  return currentDateInfo(preScRect);
+}
+
+export function applyDateJump(info) {
   const jump = $('#dateJump'); if (!jump) return;
-  const info = currentDateInfo();
   if (!info) { jump.classList.remove('on'); return; }
   jump.textContent = info.text;
   jump.dataset.day = info.day;
   jump.classList.add('on');
   clearTimeout(dateJumpTimer);
   dateJumpTimer = setTimeout(() => jump.classList.remove('on'), 1200);
+}
+
+export function updateDateJump() {
+  applyDateJump(measureDateInfo());
 }
 
 /* ---------- 打开日期菜单 / 对话导航 ---------- */
@@ -122,8 +130,15 @@ function currentChatEntry(items) {
   return best;
 }
 
-function dateBodyHTML(uniq, curDay) {
-  return uniq.map(([d, t]) =>
+function dateBodyHTML(uniq, curDay, unloadedMonths) {
+  let head = '';
+  if (Array.isArray(unloadedMonths) && unloadedMonths.length) {
+    head = unloadedMonths.map(mk =>
+      '<button type="button" data-load-month="' + esc(mk) + '" title="点击按需加载该月记录">' +
+      esc(mk) + ' · 按需加载</button>'
+    ).join('');
+  }
+  return head + uniq.map(([d, t]) =>
     '<button type="button" data-day="' + d + '"' +
       (d === curDay ? ' class="cur"' : '') + '>' + esc(t) + '</button>'
   ).join('');
@@ -171,11 +186,12 @@ function positionChatPeek(peek, item) {
 export function openDatePicker() {
   const sc = $('#entriesScroll');
   const n = Store.node(Store.ui.selectedId);
-  if (!sc || !n || !n.entries.length) return;
+  const hasFiles = Array.isArray(n && n._entryFiles) && n._entryFiles.length > 0;
+  if (!sc || !n || (!n.entries.length && !hasFiles)) return;
 
   if (dateMenuClose) dateMenuClose();
 
-  /* 日期列表必须来自整个话题，而不是当前已渲染的 80 条 */
+  /* 已加载的日期 + 尚未加载的历史月份（按需点击加载，不必一次读完全部历史） */
   const dayMap = new Map();
   for (const e of n.entries) {
     const k = dayKeyOfEntry(e);
@@ -183,10 +199,16 @@ export function openDatePicker() {
   }
   const uniq = [...dayMap.entries()]
     .sort((a, b) => dayKeyNum(a[0]) - dayKeyNum(b[0]));
-  if (!uniq.length) return;
+  const unloadedMonths = (n._allLoaded === false && Array.isArray(n._entryFiles))
+    ? n._entryFiles
+        .filter(fn => !(n._loadedFiles && n._loadedFiles.has(fn)))
+        .map(monthKeyFromFile)
+        .filter(Boolean)
+    : [];
+  if (!uniq.length && !unloadedMonths.length) return;
 
   const curInfo = currentDateInfo();
-  const curDay = (curInfo && curInfo.day) || uniq[uniq.length - 1][0];
+  const curDay = (curInfo && curInfo.day) || (uniq.length ? uniq[uniq.length - 1][0] : '');
   const showChat = isAiTopic(n);
   const chat = showChat ? conversationItems(n) : [];
   if (showChat && navTab === 'chat') {
@@ -247,14 +269,14 @@ export function openDatePicker() {
       const cur = body.querySelector('.cur');
       if (cur) body.scrollTop = Math.max(0, cur.offsetTop - body.clientHeight / 2 + cur.offsetHeight / 2);
     } else {
-      body.innerHTML = dateBodyHTML(uniq, curDay);
+      body.innerHTML = dateBodyHTML(uniq, curDay, unloadedMonths);
       const cur = body.querySelector('.cur');
       if (cur) body.scrollTop = Math.max(0, cur.offsetTop - body.clientHeight / 2 + cur.offsetHeight / 2);
     }
   };
 
   /* 先按日期列表量一次宽度并锁死：切到“对话”时面板不再变宽。 */
-  body.innerHTML = dateBodyHTML(uniq, curDay);
+  body.innerHTML = dateBodyHTML(uniq, curDay, unloadedMonths);
   const dateWidth = Math.ceil(menu.getBoundingClientRect().width);
   if (dateWidth) menu.style.width = dateWidth + 'px';
   renderBody();
@@ -271,8 +293,28 @@ export function openDatePicker() {
     });
   });
 
-  /* 列表点击 → 跳转 */
-  body.addEventListener('click', ev => {
+  /* 列表点击 → 跳转（支持点击未加载月份按需加载并跳转） */
+  body.addEventListener('click', async ev => {
+    const lm = ev.target.closest('[data-load-month]');
+    if (lm) {
+      const mk = lm.dataset.loadMonth;
+      lm.disabled = true;
+      lm.textContent = mk + ' · 加载中…';
+      try {
+        await loadSpecificMonth(n, mk, false);
+        const firstInMonth = n.entries.find(e => dayKeyOfEntry(e).startsWith(mk));
+        if (firstInMonth) {
+          close();
+          jumpToRow(n, firstInMonth.id);
+        } else {
+          toast(mk + ' 月没有可跳转的记录');
+          close();
+        }
+      } catch (e) {
+        toast('加载月份失败：' + ((e && e.message) || e));
+      }
+      return;
+    }
     const day = ev.target.closest('[data-day]');
     if (day) { jumpToDay(sc, day.dataset.day); return; }
     const chatItem = ev.target.closest('[data-eid]');
@@ -331,9 +373,17 @@ async function openCustomCalendar(sc, currentDayKey) {
   });
 }
 
-function pickDayAndJump(sc, key) {
+async function pickDayAndJump(sc, key) {
   const n = Store.node(Store.ui.selectedId);
-  if (!n || !n.entries.length) { toast('还没有任何记录'); return; }
+  if (!n) { toast('还没有任何记录'); return; }
+
+  /* 懒加载模式：目标月份还没读进内存时，先按需加载该月（含跨时区相邻月） */
+  const mk = String(key || '').slice(0, 7);
+  if (mk && n._allLoaded === false && !(n._loadedFiles && n._loadedFiles.has(monthFileName(mk)))) {
+    try { await loadSpecificMonth(n, mk, true); } catch (e) {}
+  }
+
+  if (!n.entries.length) { toast('还没有任何记录'); return; }
 
   const first = n.entries[0];
   /* 早于第一条记录 → 跳到第一条 */

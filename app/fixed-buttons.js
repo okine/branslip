@@ -88,9 +88,11 @@ async function clearCacheFlow() {
   clearRuntimeCaches({ scrollMemo: false });
   toast('缓存已清理，正在重新加载');
 
-  /* 4) 恢复：优先把分页窗口切回"包含那条记录"的范围，再连对几帧 */
+  /* 4) 恢复：强制重建当前分页窗口与哨兵观察器，再连对几帧；
+        否则 loadedStart/loadedEnd 已归零且 earlierIO/laterIO 已断开。 */
   const node = Store.node(nodeId);
-  if (anchor && anchor.id && node && renderAroundEntry(node, anchor.id)) {
+  if (!Store.ui.merged && anchor && anchor.id && node &&
+      renderAroundEntry(node, anchor.id, { force: true })) {
     settleTopAnchor(anchor, 4);
   } else {
     PORTS.renderAll?.();

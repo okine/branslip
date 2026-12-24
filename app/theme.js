@@ -29,19 +29,25 @@ import { toast, closeMenu, wireOutsideClose, makeEscapable } from './ui.js';
 const THEME_FILE = '_主题.json';
 const THEME_KEY = { main: 'main', bubble: 'bubble', border: 'borderColor' };
 
-export const theme = {
-  main:   { h: 166, s: 62, b: 32 },
+const DEFAULT_THEME = () => ({
+  main: { h: 166, s: 62, b: 32 },
   bubble: null,
   borderColor: null,
-  borderThickness:2,
+  borderThickness: 2,
   bg: null,
   bgMask: 45,
   bgDesktop: null,
   bgMobile: null,
   bgMaskDesktop: 45,
   bgMaskMobile: 35,
-  dialogue: true, 
-};
+  dialogue: true,
+});
+
+export const theme = DEFAULT_THEME();
+
+function resetThemeDefaults() {
+  Object.assign(theme, DEFAULT_THEME());
+}
 const BG_PROFILE = (PLATFORM.isAndroid || PLATFORM.isMobileWeb) ? 'mobile' : 'desktop';
 const BG_LABEL = BG_PROFILE === 'mobile' ? '手机' : '桌面';
 const BG_OTHER = BG_PROFILE === 'mobile' ? 'desktop' : 'mobile';
@@ -71,10 +77,15 @@ function bgFileForProfile(profile, ext) {
 
 let themeTab = 'main';
 let bgUrl = null;
+let bgSeq = 0;
 let themeDirty = false;       // ★ 新增
 /* ---------- 颜色与变量 ---------- */
 
-function hsl(h, s, l) { return 'hsl(' + h + ' ' + s + '% ' + l + '%)'; }
+function hsl(h, s, l) {
+  const cs = Math.max(0, Math.min(100, s));
+  const cl = Math.max(0, Math.min(100, l));
+  return 'hsl(' + h + ' ' + cs + '% ' + cl + '%)';
+}
 
 function applyTheme() {
   const m = theme.main;
@@ -92,14 +103,15 @@ function applyTheme() {
   const b = theme.bubble || { h: m.h, s: Math.max(8, m.s - 38), b: 90 };
   r.setProperty('--bubble', hsl(b.h, b.s, b.b));
 
-  /* 描边 */
+  /* 描边：允许 borderThickness 为 0（无描边） */
   const bdc = theme.borderColor || { h: m.h, s: Math.max(8, m.s - 30), b: 55 };
-  const bdt = theme.borderThickness || 2;
-  r.setProperty('--bubble-bd-color', 'hsl(' + bdc.h + ' ' + bdc.s + '% ' + bdc.b + '% / 0.35)');
+  const bdt = theme.borderThickness != null ? theme.borderThickness : 2;
+  r.setProperty('--bubble-bd-color', 'hsl(' + bdc.h + ' ' + Math.max(0, Math.min(100, bdc.s)) + '% ' + Math.max(0, Math.min(100, bdc.b)) + '% / 0.35)');
   r.setProperty('--bubble-bd-width', bdt + 'px'); 
 
-  /* 联动色相 —— 滑条轨道用 */
-  const editing = (themeTab === 'main' || !theme[themeTab]) ? m : theme[themeTab];
+  /* 联动色相 —— 滑条轨道用（border tab 对应 theme.borderColor） */
+  const tabKey = THEME_KEY[themeTab];
+  const editing = (themeTab === 'main' || !tabKey || !theme[tabKey]) ? m : theme[tabKey];
   r.setProperty('--th', editing.h);
 
   /* 背景蒙版强度 */
@@ -109,6 +121,9 @@ function applyTheme() {
 /* ---------- 读盘 / 写盘 ---------- */
 
 async function readTheme() {
+  if (!Store.dir) return theme;
+  /* 先还原默认主题，避免切换到没有 _主题.json 的新目录时残留上一库的配色与背景 */
+  resetThemeDefaults();
   try {
     const t = JSON.parse(await Storage.readText(Store.dir, THEME_FILE)) || {};
     /* 旧格式 → 新格式 */
@@ -117,7 +132,6 @@ async function readTheme() {
         h: t.hue,
         s: typeof t.sat === 'number' ? t.sat : 62,
         b: typeof t.bri === 'number' ? t.bri : 32,
-        
       };
     } else if (t.main) {
       theme.main = t.main;
@@ -125,7 +139,7 @@ async function readTheme() {
     theme.bubble = t.bubble || null;
     theme.borderColor = t.borderColor || null; 
     theme.borderThickness = typeof t.borderThickness === 'number'
-    ? t.borderThickness : 2;         
+      ? t.borderThickness : 2;         
     const legacyBg = (typeof t.bg === 'string' && t.bg) ? t.bg : null;
     const legacyMask = typeof t.bgMask === 'number' ? t.bgMask : 45;
     theme.bgDesktop = (typeof t.bgDesktop === 'string' && t.bgDesktop) ? t.bgDesktop : legacyBg;
@@ -136,7 +150,10 @@ async function readTheme() {
     theme.bgMask = activeBgMask();
     theme.dialogue = (t.dialogue !== false);
     return theme;
-  } catch (e) { return theme; }
+  } catch (e) {
+    resetThemeDefaults();
+    return theme;
+  }
 }
 
 export async function writeTheme() {
@@ -166,6 +183,7 @@ function ensureBgLayer() {
 }
 
 async function applyBg(name) {
+  const seq = ++bgSeq;
   const layer = ensureBgLayer();
   if (bgUrl) { URL.revokeObjectURL(bgUrl); bgUrl = null; }
   if (!name) {
@@ -175,11 +193,18 @@ async function applyBg(name) {
   }
   try {
     const fh = await resolveFile(Store.dir, name);
-    bgUrl = URL.createObjectURL(await fh.getFile());
+    const url = URL.createObjectURL(await fh.getFile());
+    if (seq !== bgSeq) {
+      URL.revokeObjectURL(url);
+      return;
+    }
+    bgUrl = url;
     layer.style.backgroundImage = 'url(' + bgUrl + ')';
     document.body.classList.add('has-bg');
   } catch (e) {
+    if (seq !== bgSeq) return;
     console.error('[主题] 背景加载失败:', name, e);
+    layer.style.backgroundImage = '';
     document.body.classList.remove('has-bg');
   }
 }
@@ -229,8 +254,11 @@ function buildCropUI(img) {
   let ro = null;
   const origRemove = mask.remove.bind(mask);
   mask.remove = () => {
-      if (ro) { ro.disconnect(); ro = null; }
-      origRemove();
+    if (ro) { ro.disconnect(); ro = null; }
+    if (img && typeof img.close === 'function') {
+      try { img.close(); } catch (e) {}
+    }
+    origRemove();
   };
 
   function resize() {

@@ -23,8 +23,9 @@ import { preprocess, postprocess } from './md-custom.js';
 import { marked } from './vendor/marked.esm.js';
 import { esc } from './utils.js';
 import { parseStampToMs, 
-  unescapeEntryBody,topicRefIdFromStamp,entryBlockId } from './format.js';
+  unescapeEntryBody, topicRefIdFromStamp, entryBlockId, monthFileName } from './format.js';
 import { Store } from './store.js';
+import { Storage } from './storage.js';
 import { pathTitles, topicRefId, findTopicByRefId } from './tree-utils.js';
 export { topicRefId, findTopicByRefId };
 
@@ -174,60 +175,319 @@ export function normalizeTopicRefId(tid) {
 }
 
 
-/* 镜像卡片：把源记录渲染成一张卡。内部不再展开镜像（防循环）。 */
-    function renderMirrorHTML(tid, block) {
-      /* 正常路径：blockId 全局索引 O(1)，不再为每个镜像扫 node.entries */
-      let node = null, e = null;
-      const hit = Store.blockEntry(block);
-      if (hit && (!tid || topicRefId(hit.node) === tid)) {
-        node = hit.node;
-        e = hit.e;
-      } else {
-        node = findTopicByRefId(tid);
-        if (!node) {
-          return '<div class="md-mirror missing">' +
-            '<div class="md-mirror-head">▣ 源话题不存在</div></div>';
-        }
-        /* 只有索引缺失/损坏时才走线性兜底 */
-        const idx = node.entries.findIndex(x => entryBlockId(x) === block);
-        if (idx < 0) {
-          return '<div class="md-mirror missing">' +
-            '<div class="md-mirror-head">▣ 源记录不存在</div>' +
-            '<div class="md-mirror-path">' + esc(node.title) + '</div></div>';
-        }
-        e = node.entries[idx];
-      }
+/* ---------- 镜像单卡版本缓存 + 按视口批量异步水合 ---------- */
 
-      const body = renderMirrorBody(e)   // ★ 一层展开
-      return '<div class="md-mirror" data-node="' + node.id + '" ' +
-            'data-tid="' + tid + '" data-block="' + block + '">' +
-        '<div class="md-mirror-head">' +
-          '<span class="md-mirror-mark">▣</span>' +
-          '<span class="md-mirror-src">来自 · ' + esc(node.title) + '</span>' +
-          '<button class="md-mirror-open" data-mirror-open>打开</button>' +
-        '</div>' +
-        '<div class="md-mirror-body">' + body + '</div>' +
-      '</div>';
+const ENTRY_FILE = '_记录.md';
+const MIRROR_CACHE_MAX = 400;
+const MIRROR_CONCURRENCY = 3;
+const mirrorCache = new Map();        // key: tid + '\0' + block → { tid, block, title, text, html, fromDisk }
+const inFlightMirrorFiles = new Map(); // key: nodeId + '\0' + fileName → Promise<Map<blockId, entry>>
+const observedMirrors = new WeakSet();
+let mirrorObserver = null;
+let mirrorGen = 0;
+
+function mirrorCacheKey(tid, block) {
+  return String(tid || '') + '\u0000' + String(block || '');
+}
+
+function getMirrorCache(key) {
+  const v = mirrorCache.get(key);
+  if (!v) return null;
+  mirrorCache.delete(key);
+  mirrorCache.set(key, v);
+  return v;
+}
+
+function setMirrorCache(key, val) {
+  if (mirrorCache.has(key)) mirrorCache.delete(key);
+  mirrorCache.set(key, val);
+  while (mirrorCache.size > MIRROR_CACHE_MAX) {
+    mirrorCache.delete(mirrorCache.keys().next().value);
+  }
+}
+
+export function invalidateMirrorCache(blockId) {
+  if (!blockId) return;
+  for (const [k, v] of mirrorCache) {
+    if (v && v.block === blockId) mirrorCache.delete(k);
+  }
+}
+
+export function clearMirrorCache() {
+  mirrorCache.clear();
+  inFlightMirrorFiles.clear();
+  mirrorGen++;
+}
+
+function shiftMonthKeyLocal(mk, delta) {
+  const m = /^(\d{4})-(\d{2})$/.exec(String(mk || ''));
+  if (!m) return null;
+  const total = (+m[1]) * 12 + (+m[2] - 1) + delta;
+  if (total < 0) return null;
+  const y = Math.floor(total / 12);
+  const mon = (total % 12) + 1;
+  return String(y).padStart(4, '0') + '-' + String(mon).padStart(2, '0');
+}
+
+function candidateUnloadedFilesForBlock(node, block) {
+  if (!node || !node._dir || node._allLoaded) return [];
+  if (!Array.isArray(node._entryFiles) || !node._entryFiles.length) return [];
+  const available = new Set(node._entryFiles);
+  const loaded = node._loadedFiles instanceof Set ? node._loadedFiles : null;
+  const out = [];
+  const add = fn => {
+    if (!fn || !available.has(fn)) return;
+    if (loaded && loaded.has(fn)) return;
+    if (!out.includes(fn)) out.push(fn);
+  };
+  const m = /^(\d{4}-\d{2})/.exec(String(block || ''));
+  if (m) {
+    const mk = m[1];
+    add(monthFileName(mk));
+    add(monthFileName(shiftMonthKeyLocal(mk, -1)));
+    add(monthFileName(shiftMonthKeyLocal(mk, 1)));
+  }
+  if (node._hasOldFile) add(ENTRY_FILE);
+  return out;
+}
+
+function buildMirrorCardHTML(node, tid, block, text, fromDisk = false) {
+  const key = mirrorCacheKey(tid, block);
+  const title = (node && node.title) || '';
+  const cached = getMirrorCache(key);
+  if (cached && cached.text === text && cached.title === title) {
+    return cached.html;
+  }
+  const body = renderMirrorBodyText(text);
+  const html = '<div class="md-mirror" data-node="' + node.id + '" ' +
+        'data-tid="' + esc(tid) + '" data-block="' + esc(block) + '">' +
+    '<div class="md-mirror-head">' +
+      '<span class="md-mirror-mark">▣</span>' +
+      '<span class="md-mirror-src">来自 · ' + esc(title) + '</span>' +
+      '<button class="md-mirror-open" data-mirror-open>打开</button>' +
+    '</div>' +
+    '<div class="md-mirror-body">' + body + '</div>' +
+  '</div>';
+  setMirrorCache(key, { tid, block, title, text, html, fromDisk });
+  return html;
+}
+
+/* 镜像卡片：把源记录渲染成一张卡。内部不再展开镜像（防循环）。 */
+function renderMirrorHTML(tid, block) {
+  /* 1. 内存 O(1) 命中：直接走单卡版本缓存（源文本或标题变了自动重算） */
+  const hit = Store.blockEntry(block);
+  if (hit && (!tid || topicRefId(hit.node) === tid)) {
+    return buildMirrorCardHTML(hit.node, tid, block, hit.e.text, false);
+  }
+
+  const node = findTopicByRefId(tid);
+  if (!node) {
+    return '<div class="md-mirror missing">' +
+      '<div class="md-mirror-head">▣ 源话题不存在</div></div>';
+  }
+
+  /* 2. 源记录不在内存：检查目标月份是否尚未加载（自动按视口异步水合，含静默话题） */
+  const unloaded = candidateUnloadedFilesForBlock(node, block);
+  if (unloaded.length) {
+    const cached = getMirrorCache(mirrorCacheKey(tid, block));
+    if (cached && cached.title === node.title) return cached.html;
+    return '<div class="md-mirror pending" data-mirror-pending="1" data-node="' + node.id + '" ' +
+          'data-tid="' + esc(tid) + '" data-block="' + esc(block) + '">' +
+      '<div class="md-mirror-head">' +
+        '<span class="md-mirror-mark">▣</span>' +
+        '<span class="md-mirror-src">来自 · ' + esc(node.title) + '</span>' +
+        '<button class="md-mirror-open" data-mirror-open>打开</button>' +
+      '</div>' +
+      '<div class="md-mirror-body"><span class="md-mirror-loading">正在读取源记录…</span></div>' +
+    '</div>';
+  }
+
+  return '<div class="md-mirror missing">' +
+    '<div class="md-mirror-head">▣ 源记录不存在</div>' +
+    '<div class="md-mirror-path">' + esc(node.title) + '</div></div>';
+}
+
+function readMirrorMonthMap(node, fileName) {
+  const fkey = node.id + '\u0000' + fileName;
+  const inflight = inFlightMirrorFiles.get(fkey);
+  if (inflight) return inflight;
+  const p = (async () => {
+    try {
+      const txt = await Storage.readText(node._dir, fileName);
+      const parsed = parseEntries(txt);
+      const byBlock = new Map();
+      for (const e of parsed) {
+        const bid = entryBlockId(e);
+        if (bid && !byBlock.has(bid)) byBlock.set(bid, e);
+      }
+      return byBlock;
+    } catch (e) {
+      return new Map();
+    } finally {
+      inFlightMirrorFiles.delete(fkey);
     }
+  })();
+  inFlightMirrorFiles.set(fkey, p);
+  return p;
+}
+
+function applyHydratedMirrorEl(el, node, tid, block, text) {
+  if (!el || !el.isConnected) return;
+  buildMirrorCardHTML(node, tid, block, text, true);
+  el.classList.remove('pending', 'missing');
+  delete el.dataset.mirrorPending;
+  const bodyEl = el.querySelector('.md-mirror-body');
+  if (bodyEl) {
+    bodyEl.innerHTML = renderMirrorBodyText(text);
+    syncMathOverflow(el);
+  }
+}
+
+function markMirrorMissingEl(el, node) {
+  if (!el || !el.isConnected) return;
+  el.classList.remove('pending');
+  el.classList.add('missing');
+  delete el.dataset.mirrorPending;
+  el.innerHTML =
+    '<div class="md-mirror-head">▣ 源记录不存在</div>' +
+    (node ? '<div class="md-mirror-path">' + esc(node.title) + '</div>' : '');
+}
+
+/** 批量异步水合一组待加载镜像占位卡：同文件合并读取，即用即丢，不挂入 Store 常驻内存。 */
+export async function hydratePendingMirrorEls(elements) {
+  const list = [...(elements || [])].filter(el => el && el.dataset && el.dataset.mirrorPending);
+  if (!list.length) return;
+  const gen = mirrorGen;
+
+  /* 按 (node, 主目标月份文件) 合并任务 */
+  const groups = new Map(); // groupKey → { node, fileName, items: [{ el, tid, block, restFiles }] }
+  for (const el of list) {
+    const tid = el.dataset.tid || '';
+    const block = el.dataset.block || '';
+    const hit = Store.blockEntry(block);
+    if (hit && (!tid || topicRefId(hit.node) === tid)) {
+      applyHydratedMirrorEl(el, hit.node, tid, block, hit.e.text);
+      continue;
+    }
+    const node = findTopicByRefId(tid) || Store.node(el.dataset.node);
+    if (!node) { markMirrorMissingEl(el, null); continue; }
+    const cached = getMirrorCache(mirrorCacheKey(tid, block));
+    if (cached && cached.title === node.title) {
+      applyHydratedMirrorEl(el, node, tid, block, cached.text);
+      continue;
+    }
+    const files = candidateUnloadedFilesForBlock(node, block);
+    if (!files.length) { markMirrorMissingEl(el, node); continue; }
+    const primary = files[0];
+    const gk = node.id + '\u0000' + primary;
+    let g = groups.get(gk);
+    if (!g) { g = { node, fileName: primary, items: [] }; groups.set(gk, g); }
+    g.items.push({ el, tid, block, restFiles: files.slice(1) });
+  }
+
+  const queue = [...groups.values()];
+  if (!queue.length) return;
+
+  let cursor = 0;
+  const worker = async () => {
+    while (cursor < queue.length) {
+      if (gen !== mirrorGen) return;
+      const g = queue[cursor++];
+      const byBlock = await readMirrorMonthMap(g.node, g.fileName);
+      if (gen !== mirrorGen) return;
+
+      for (const it of g.items) {
+        if (!it.el.isConnected) continue;
+        let found = byBlock.get(it.block) || null;
+        if (!found && it.restFiles.length) {
+          for (const extraFn of it.restFiles) {
+            if (gen !== mirrorGen) return;
+            const extraMap = await readMirrorMonthMap(g.node, extraFn);
+            found = extraMap.get(it.block) || null;
+            if (found) break;
+          }
+        }
+        if (gen !== mirrorGen || !it.el.isConnected) continue;
+        if (found) applyHydratedMirrorEl(it.el, g.node, it.tid, it.block, found.text);
+        else markMirrorMissingEl(it.el, g.node);
+      }
+    }
+  };
+
+  const runners = Array.from({ length: Math.min(MIRROR_CONCURRENCY, queue.length) }, () => worker());
+  await Promise.all(runners);
+}
+
+function makeMirrorObserver() {
+  if (typeof IntersectionObserver !== 'function') return null;
+  return new IntersectionObserver(function (entries) {
+    const batch = [];
+    for (const en of entries) {
+      if (!en.isIntersecting) continue;
+      const el = en.target;
+      this.unobserve(el);
+      batch.push(el);
+    }
+    if (batch.length) hydratePendingMirrorEls(batch);
+  }, { root: null, rootMargin: '400px 0px' });
+}
+
+export function resetMirrorObserver() {
+  if (mirrorObserver) mirrorObserver.disconnect();
+  mirrorObserver = makeMirrorObserver();
+  mirrorGen++;
+}
+
+export function hydrateMirrors(scope) {
+  const root = scope || (typeof document !== 'undefined' ? document.querySelector('#entries') : null);
+  if (!root || typeof root.querySelectorAll !== 'function') return;
+  const pending = [...root.querySelectorAll('.md-mirror[data-mirror-pending]')];
+  if (!pending.length) return;
+  if (!mirrorObserver) mirrorObserver = makeMirrorObserver();
+  if (!mirrorObserver) {
+    hydratePendingMirrorEls(pending);
+    return;
+  }
+  for (const el of pending) {
+    if (observedMirrors.has(el)) continue;
+    observedMirrors.add(el);
+    mirrorObserver.observe(el);
+  }
+}
+
+export function unobserveMirrors(scope) {
+  if (!scope || !mirrorObserver || typeof scope.querySelectorAll !== 'function') return;
+  for (const el of scope.querySelectorAll('.md-mirror[data-mirror-pending]')) {
+    mirrorObserver.unobserve(el);
+    observedMirrors.delete(el);
+  }
+}
 
 
 /* ---------- 公式溢出检测 ---------- */
 
 let _mathRaf = null;
+let _mathRoot = null;
 let _mathWatcherInstalled = false;
 
 /* 扫一遍 root 下所有 .katex-display，真溢出才加 .scrollable。
-   +2 是给 subpixel 舍入留的容差。 */
+   先批量读全部几何尺寸，再统一写 class，避免循环内读写交错触发 N 次强制重排。 */
 export function syncMathOverflow(root) {
+  const want = root || document;
+  /* 若已排队的 rAF 只扫局部，但新请求要扫 document，则升级为 document */
+  if (!_mathRoot || want === document) _mathRoot = want;
   if (_mathRaf) return;
   _mathRaf = requestAnimationFrame(() => {
     _mathRaf = null;
-    root = root || document;
-    for (const el of root.querySelectorAll('.katex-display')) {
-      /* scrollWidth 会把 nowrap 溢出的内容宽度算进去；
-         clientWidth 是元素自身的可视宽度。
-         +1 给 subpixel 舍入留容差。 */
-      el.classList.toggle('scrollable', el.scrollWidth > el.clientWidth + 2);
+    const scope = _mathRoot || document;
+    _mathRoot = null;
+    const els = scope.querySelectorAll('.katex-display');
+    const results = [];
+    for (const el of els) {
+      results.push([el, el.scrollWidth > el.clientWidth + 2]);
+    }
+    for (const [el, over] of results) {
+      el.classList.toggle('scrollable', over);
     }
   });
 }
@@ -313,10 +573,10 @@ export function renderMDCached(src) {
   return h;
 }
 
-/* 镜像内容不缓存 —— 每次从源头重取，保证同步 */
-function renderMirrorBody(e) {
+/* 镜像正文渲染：外层单卡缓存按源文本版本命中，避免重复跑 marked / KaTeX */
+function renderMirrorBodyText(text) {
   return renderTextParts(
-    e.text,
+    text,
     p =>
       '<button type="button" class="mirror-img" title="图片存放在源话题，点击前往查看">' +
         '<span class="mi-ic">🖼</span>' +
@@ -339,6 +599,7 @@ export function invalidateMDCache(src) {
 export function clearMDCache() {
   Store.mdCache.clear();
   mdCacheBytes = 0;
+  clearMirrorCache();
 }
 
 /* ---------- 图片拆分 ---------- */

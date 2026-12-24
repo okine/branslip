@@ -11,7 +11,7 @@
  */
 
 import { esc } from './utils.js';
-import { fmtStamp } from './format.js';
+import { fmtStamp, entryBlockId } from './format.js';
 import { stripImages, stripQuoteHeader } from './md.js';
 import { Store } from './store.js';
 import { findTopicByRefId, findByPath } from './tree-utils.js';
@@ -53,12 +53,19 @@ function showRefPreview(ref) {
   }
 
   if (bid) {
-    /* 直接走 blockIndex：O(1)，而且目标可能不在按路径找到的那个话题里。
-       找不到就明确显示"不存在"，不要退化成"最近 3 条"。 */
+    /* 优先匹配目标话题内的条目，避免汇总话题/跨话题同 blockId 冲突串台；
+       仅当目标话题内找不到时再回退全局 blockIndex。 */
     const hit = Store.blockEntry(bid);
-    if (hit && hit.e) {
+    if (hit && hit.e && hit.node === node) {
       entry = hit.e;
-      if (hit.node) node = hit.node;
+    } else {
+      const local = node.entries.find(e => entryBlockId(e) === bid);
+      if (local) {
+        entry = local;
+      } else if (hit && hit.e) {
+        entry = hit.e;
+        if (hit.node) node = hit.node;
+      }
     }
   }
 

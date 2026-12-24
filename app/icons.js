@@ -33,6 +33,7 @@ export const I = {
   check: svg('<polyline points="20 6 9 17 4 12"/>', 14, 2.2),
   layers:svg('<path d="M12 3l9 5-9 5-9-5 9-5z"/><path d="M3 13l9 5 9-5"/>', 14),
   import: svg('<path d="M12 3v11"/><polyline points="8 10 12 14 16 10"/><path d="M5 21h14"/>', 14, 2),
+  download: svg('<path d="M12 4v10"/><polyline points="8 10 12 14 16 10"/><path d="M5 20h14"/>', 13, 2),
   relevance: svg('<path d="M 4 8 C 11 8, 11 16, 18 16" /><path d="M 4 16 C 11 16, 11 8, 18 8" />', 14, 1.8),
   sparkles: svg('<path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8L12 3z"/><path d="M19 15l.8 2.2L22 18l-2.2.8L19 21l-.8-2.2L16 18l2.2-.8L19 15z"/>', 16, 1.7),
   user:  svg('<circle cx="12" cy="8" r="4"/><path d="M4 21c0-4 3.5-6 8-6s8 2 8 6"/>', 14),

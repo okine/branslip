@@ -206,6 +206,7 @@ export function setStatus(s, st) {
     dot.style.background = '#5FA268';
     dot.style.animation = '';
     dot.title = '';
+    txt.style.cursor = '';
     txt.textContent = use
       ? ('已保存 · ' + use.t + ' 个话题 · ' + use.e + ' 条记录')
       : '已保存';
@@ -230,6 +231,7 @@ export function setStatus(s, st) {
     dot.style.background = '#C9A227';
     dot.style.animation = 'savePulse 1.1s ease-in-out infinite';
     dot.title = text;
+    txt.style.cursor = '';
     txt.textContent = text;
     return;
   }
@@ -238,6 +240,7 @@ export function setStatus(s, st) {
     pendingShownAt = 0;
     dot.style.background = '#B2402C';
     dot.style.animation = '';
+    txt.style.cursor = 'pointer';
     txt.textContent = '操作中断：点击查看';
     return;
   }
@@ -246,6 +249,7 @@ export function setStatus(s, st) {
   dot.style.background = '#B9B09B';
   dot.style.animation = '';
   dot.title = '';
+  txt.style.cursor = '';
   txt.textContent = '未连接';
 }
 
@@ -323,11 +327,11 @@ function openErrorDetail() {
   md.querySelector('[data-ok]').addEventListener('click', closeModal);
 }
 
-/* 红灯点击 → 看详情 → 看过才绿。
-   用委托，避免模块顶层执行时 #saveDot 尚未就绪（虽然目前能拿到）。 */
+/* 红灯或提示文字点击 → 看详情 → 看过才绿。
+   用委托，避免模块顶层执行时 #saveDot / #saveText 尚未就绪。 */
 document.addEventListener('click', e => {
   const t = e.target;
-  if (!t || t.id !== 'saveDot') return;
+  if (!t || typeof t.closest !== 'function' || !t.closest('#saveDot, #saveText')) return;
   if (!Store.fs.hasError) return;
   openErrorDetail();
 });
@@ -359,15 +363,18 @@ let _exiting = false;
 
 function hasUnsavedWork() {
   return draftTopicIds().length > 0
+    || !!(Store.ui.editingEntry || Store.ui.renaming || Store.ui.creatingParent)
     || Store.fs.pending > 0
     || (Store.fs.busyOps || 0) > 0;
 }
 
 function unsavedSummary() {
   const d = draftTopicIds().length;
+  const editing = !!(Store.ui.editingEntry || Store.ui.renaming || Store.ui.creatingParent);
   const p = Store.fs.pending;
   const bits = [];
   if (d) bits.push(d + ' 个话题里有草稿');
+  if (editing) bits.push('正在编辑记录或话题名');
   if (p) bits.push(p + ' 个写入还在排队');
   if (!p && (Store.fs.busyOps || 0) > 0) bits.push('导入还在进行');
   return bits.join('，');

@@ -10,9 +10,9 @@
 
 import { Store } from './store.js';
 import { resolveFile } from './io.js';
-import { imageRefs } from './md.js';
+import { imageRefs, hydrateMirrors, resetMirrorObserver, unobserveMirrors } from './md.js';
 import { fmtDay, fmtTime } from './format.js';
-import { openLightbox } from './ui.js';
+import { openLightbox, toast } from './ui.js';
 import { scrollIntoViewIn, flashEl } from './scroll-utils.js'
 import {$} from './utils.js'
 
@@ -66,10 +66,11 @@ function makeImgObserver() {
   }, { root: null, rootMargin: '800px 0px' });
 }
 
-/** 渲染前调用：断开对旧 <img> 的强引用，重建观察器 */
+/** 渲染前调用：断开对旧 <img> 与待水合镜像的强引用，重建观察器 */
 export function resetImgObserver() {
   if (imgObserver) imgObserver.disconnect();
   imgObserver = makeImgObserver();
+  resetMirrorObserver();
 }
 
 resetImgObserver();   // 首次建立
@@ -106,14 +107,57 @@ resetImgObserver();   // 首次建立
     await loadOne(img, node);
   }
 
+  /** 点击贴纸占位按钮时才加载贴纸文件，加载成功后替换为可点开灯箱的 img.eimg.ok。 */
+  export async function loadStickerStub(btn) {
+    if (!btn || btn.dataset.loading === '1') return false;
+    const path = btn.dataset.stickerSrc;
+    if (!path) return false;
+    btn.dataset.loading = '1';
+    btn.classList.add('loading');
+
+    const row = btn.closest ? btn.closest('[data-node]') : null;
+    const node = Store.node(row ? row.dataset.node : Store.ui.selectedId);
+    const url = await getImageURL(node, path);
+    if (!btn.isConnected) return false;
+
+    if (url === CACHE_CLEARED) {
+      delete btn.dataset.loading;
+      btn.classList.remove('loading');
+      return false;
+    }
+    if (url) {
+      const img = document.createElement('img');
+      img.className = 'eimg ok';
+      img.src = url;
+      img.alt = btn.dataset.stickerAlt || 'sticker:';
+      img.dataset.path = path;
+      img.dataset.stickerLoaded = '1';
+      btn.replaceWith(img);
+      return true;
+    }
+
+    const emoji = (btn.dataset.stickerAlt || '').replace(/^sticker:/, '').trim() || '贴纸';
+    const fallback = document.createElement('span');
+    fallback.className = 'tg-sticker';
+    fallback.title = '贴纸文件缺失：' + path;
+    fallback.textContent = emoji;
+    btn.replaceWith(fallback);
+    toast('贴纸文件缺失：' + path);
+    return false;
+  }
+
   const hydratedSet = new WeakSet();
   export function hydrateImages(scope) {
     const root = scope || document.querySelector('#entries');
-    for (const img of root.querySelectorAll('img.eimg[data-src]')) {
-      if (hydratedSet.has(img)) continue;
-      hydratedSet.add(img);
-      imgObserver.observe(img);
+    if (root) {
+      for (const img of root.querySelectorAll('img.eimg[data-src]')) {
+        if (String(img.alt || '').startsWith('sticker:')) continue;
+        if (hydratedSet.has(img)) continue;
+        hydratedSet.add(img);
+        imgObserver.observe(img);
+      }
     }
+    hydrateMirrors(root);
   }
 
   /** 清掉 URL 缓存后，把已经水合的 <img> 还原成待水合状态并重新观察。
@@ -125,6 +169,7 @@ resetImgObserver();   // 首次建立
       /* 观察器已经重建，所有旧 img 都要重新登记，包括还没加载的。 */
       hydratedSet.delete(img);
       if (!img.dataset.path) continue;
+      if (img.dataset.stickerLoaded === '1' || String(img.alt || '').startsWith('sticker:')) continue;
       img.dataset.src = img.dataset.path;
       img.removeAttribute('src');
       img.classList.remove('ok');
@@ -132,13 +177,14 @@ resetImgObserver();   // 首次建立
     hydrateImages(root);
   }
 
-  /** 关闭全屏页时，把它里面还没进入视口的图片从全局观察器摘掉 */
+  /** 关闭全屏页时，把它里面还没进入视口的图片与待水合镜像从全局观察器摘掉 */
   export function unobserveImages(scope) {
     if (!scope) return;
     for (const img of scope.querySelectorAll('img.eimg[data-src]')) {
       imgObserver.unobserve(img);
       hydratedSet.delete(img);
     }
+    unobserveMirrors(scope);
   }
 
 export async function hydrateIn(container, node) {
@@ -345,6 +391,18 @@ function trimURLCache(keepKey) {
 const EXT_URL_RE = /^(https?:|data:|blob:)/i;
 
 const CACHE_CLEARED = Symbol('cache-cleared');
+
+/** 同步查看当前内存里是否已有该图的 pending 或已提交缓存（不触发读盘）。 */
+export function peekImageURL(node, path) {
+  if (!path) return undefined;
+  if (EXT_URL_RE.test(path)) return path;
+  if (!node) return undefined;
+  const key = node.id + '\u0000' + path;
+  const pending = pendingUrls.get(key);
+  if (typeof pending === 'string') return pending;
+  return Store.urlCache.get(key);
+}
+
 export function getImageURL(node, path) {
   if (!path) return Promise.resolve(null);
   if (EXT_URL_RE.test(path)) return Promise.resolve(path);

@@ -24,16 +24,18 @@ import { Store, draftTopicIds } from './store.js';
 import { Storage } from './storage.js';
 import { PLATFORM, invoke, currentWindow } from './platform.js';
 import { $, esc } from './utils.js';
+import { MONTH_RE } from './format.js';
 import { I } from './icons.js';
 import {
   rewriteAllOrders,
 } from './io.js';
 import { clearRuntimeCaches } from './cacheClear.js';
+import { loadStickerStub } from './image.js';
 import { resetMeta } from './meta-row.js';
 import { 
   toast, runTopEsc, confirmDialog, openSide, openMenuAt, toggleMenu
 } from './ui.js';
-import { scanChildren, rescanFromDisk, wireLoader } from './loader.js';
+import { scanChildren, rescanFromDisk, wireLoader, loadSpecificMonth } from './loader.js';
 import { enqueue, waitForIdle, installExitGuard } from './writer.js';
 import {
   findNode, findByPath, pathOf, pOf, findTopicByRefId, collapseAll,
@@ -59,7 +61,7 @@ import {
 } from './composer.js';
 import { wireTrash } from './trash.js';
 import { hideRefPreview } from './ref-preview.js';
-import { wireImage } from './image.js';
+import { wireImage, clearURLCacheFor } from './image.js';
 import { initFixedButtons, syncFixedButtons } from './fixed-buttons.js';
 
 
@@ -121,7 +123,17 @@ function renderTop() {
       (i === p.length - 1 ? ' data-crumb-current="1"' : '') + '>' + esc(x.title) + '</button>'
     ).join('<span class="sep">›</span>');
   }
-  $('#topCount').textContent = n.entries.length + ' 条记录';
+  const cntEl = $('#topCount');
+  if (cntEl) {
+    if (n.silent && !n._entriesLoaded) {
+      const mCnt = Array.isArray(n._entryFiles) ? n._entryFiles.length : 0;
+      cntEl.textContent = mCnt ? ('静默 · ' + mCnt + ' 个月') : '静默话题';
+    } else if (n._allLoaded === false && Array.isArray(n._entryFiles) && n._entryFiles.length) {
+      cntEl.textContent = '已加载 ' + n.entries.length + ' 条 / ' + n._entryFiles.length + ' 个月';
+    } else {
+      cntEl.textContent = n.entries.length + ' 条记录';
+    }
+  }
 }
 
 $('#crumbs').addEventListener('click', ev => {
@@ -151,14 +163,18 @@ window.addEventListener('resize', () => {
 function updateComposer() {
   const merged = !!Store.ui.merged;
   const n = findNode(Store.ui.selectedId);
+  const silentUnloaded = !!(n && n.silent && !n._entriesLoaded);
+  const disabled = merged || silentUnloaded;
   const ta = $('#inputArea');
   const sb = $('#sendBtn');
 
-  ta.disabled = merged;
+  ta.disabled = disabled;
   ta.placeholder = merged
     ? '时间流视图下不可写入，请先选一个话题'
-    : (n ? '记一条到「' + n.title + '」…' : '');
-  if (sb) sb.disabled = merged;
+    : (silentUnloaded
+      ? '静默话题尚未加载，请先点击「加载记录」'
+      : (n ? '记一条到「' + n.title + '」…' : ''));
+  if (sb) sb.disabled = disabled;
 }
 
 function renderMain() { renderTop(); renderEntries(); updateComposer(); }
@@ -208,10 +224,40 @@ initSearch({
   panel: $('#searchPanel'),
   tree: $('#treeScroll'),
   onOpenTopic: id => select(id),
-  onOpenEntry: (nodeId, entryId) => {
-    select(nodeId);
-    Store.ui.flashEntry = entryId;
-    renderEntries();
+  onOpenEntry: async (nodeId, entryId, extra) => {
+    const node = findNode(nodeId);
+    if (!node) return;
+    let targetEntryId = entryId;
+    if (!Store.entry(entryId) && extra) {
+      /* 命中来自磁盘流式扫描的未加载月份：按需加载目标月份后再精准定位 */
+      let mk = '';
+      const fnMatch = extra.fileName ? MONTH_RE.exec(String(extra.fileName)) : null;
+      if (fnMatch) {
+        mk = fnMatch[1];
+      } else if (extra.stamp && /^\d{4}-\d{2}/.test(extra.stamp)) {
+        mk = extra.stamp.slice(0, 7);
+      } else if (Number.isFinite(extra.createdAt)) {
+        const d = new Date(extra.createdAt);
+        mk = d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0');
+      }
+      try {
+        if (mk) await loadSpecificMonth(node, mk, true);
+        else if (node._hasOldFile) await loadSpecificMonth(node, '1970-01', false);
+        resetMeta();
+        const hit = node.entries.find(e =>
+          (extra.stamp && e._writeStamp === extra.stamp) ||
+          (e.createdAt === extra.createdAt && e.text === extra.text)
+        );
+        if (hit) targetEntryId = hit.id;
+      } catch (e) {
+        toast('读取记录所在月份失败：' + ((e && e.message) || e));
+        return;
+      }
+    }
+    const same = !Store.ui.merged && Store.ui.selectedId === nodeId;
+    Store.ui.flashEntry = targetEntryId;
+    select(nodeId, { noScrollRestore: true });
+    if (same) renderEntries();
   },
 });
 
@@ -253,6 +299,14 @@ window.__shBack = () => {
 
 
 document.addEventListener('click', e => {
+  /* ── 0. 贴纸占位：点击加载贴纸图片 ── */
+  const st = e.target.closest('.sticker-stub');
+  if (st) {
+    e.preventDefault();
+    loadStickerStub(st);
+    return;
+  }
+
   /* ── 1. 镜像卡头：打开源 ── */
   const mo = e.target.closest('[data-mirror-open]');
   if (mo) {
@@ -262,7 +316,7 @@ document.addEventListener('click', e => {
       const block = card.dataset.block;
       const node = findTopicByRefId(tid);
       if (node) {
-        if (Store.ui.merged) exitMerge();
+        if (Store.ui.merged) exitMerge({ skipRender: true });
         if (node.silent && !node._entriesLoaded) {
           select(node.id);
           toast('目标消息在静默话题中，请先加载记录');
@@ -310,7 +364,7 @@ document.addEventListener('click', e => {
       if (!node) { toast('引用的话题不存在：' + path); return; }
     }
 
-    if (Store.ui.merged) exitMerge();
+    if (Store.ui.merged) exitMerge({ skipRender: true });
 
     if (node.silent && !node._entriesLoaded) {
       select(node.id);
@@ -347,7 +401,7 @@ document.addEventListener('click', e => {
     if (!node) node = Store.node(Store.ui.selectedId);
     if (!node) { toast('找不到关联的目标'); return; }
 
-    if (Store.ui.merged) exitMerge();
+    if (Store.ui.merged) exitMerge({ skipRender: true });
     if (node.silent && !node._entriesLoaded) {
       select(node.id);
       toast('目标消息在静默话题中，请先加载记录');
@@ -385,10 +439,15 @@ document.addEventListener('click', e => {
   const tag = e.target.closest('.src-tag'); if (!tag) return;
   const eid = tag.closest('[data-eid]').dataset.eid;
   const nid = tag.dataset.src;
-  exitMerge();
-  select(nid);
-  Store.ui.flashEntry = eid;
-  renderEntries();
+  const same = Store.ui.selectedId === nid;
+  if (same) {
+    Store.ui.flashEntry = eid;
+    exitMerge();
+  } else {
+    exitMerge({ skipRender: true });
+    Store.ui.flashEntry = eid;
+    select(nid, { noScrollRestore: true });
+  }
 });
 
 
@@ -436,6 +495,10 @@ wireBoot({ renderAll });
 wireLoader({
   renderAll, select, enqueue, waitForIdle,
   clearCaches: () => clearRuntimeCaches(),
+  onEvictTopic: node => {
+    if (node) clearURLCacheFor(node.id);
+    resetMeta();
+  },
   resetMeta, toast, confirmDialog,
 });
 installExitGuard();

@@ -163,6 +163,35 @@ function messagesToEntries(messages) {
   return entries;
 }
 
+/* ---------- 聊天类型分类（私聊 / 群聊） ---------- */
+
+/**
+ * 识别 QQ 聊天类型：'private'（私聊）| 'group'（群聊）| ''（未识别）。
+ * 优先依据 chatInfo.type，缺省时回退到导出文件名前缀（friend_ / group_）。
+ */
+export function classifyQQChatType(rawType, fallbackFileName = '') {
+  if (rawType === 2 || rawType === '2') return 'group';
+  if (rawType === 1 || rawType === '1') return 'private';
+  const s = String(rawType || '').trim().toLowerCase();
+  if (s) {
+    if (s === 'group' || s === 'group_chat' || s === 'troop' ||
+        s === 'discuss' || s === 'discussion' || s === '群聊' || s === '群' ||
+        s.includes('group')) {
+      return 'group';
+    }
+    if (s === 'private' || s === 'friend' || s === 'c2c' || s === 'single' ||
+        s === 'direct' || s === 'personal' || s === 'personal_chat' ||
+        s === 'private_chat' || s === 'temp' || s === '私聊' || s === '好友' ||
+        s.includes('private') || s.includes('friend')) {
+      return 'private';
+    }
+  }
+  const fn = String(fallbackFileName || '').trim();
+  if (/^group_/i.test(fn)) return 'group';
+  if (/^friend_/i.test(fn)) return 'private';
+  return '';
+}
+
 /* ---------- 顶层 API ---------- */
 
 export function parseQQExport(jsonText) {
@@ -198,6 +227,7 @@ export function parseQQExport(jsonText) {
       title,
       sourceId: chatInfo.peerUid != null ? String(chatInfo.peerUid) : null,
       sourceCreatedAt: null,
+      chatKind: classifyQQChatType(chatInfo.type),
       root,
     });
 

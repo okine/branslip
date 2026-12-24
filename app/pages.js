@@ -27,7 +27,7 @@ import { hydrateImages, unobserveImages } from './image.js';
 import { walk,stats } from './tree-utils.js';
 import { select } from './tree.js';
 import { renderEntries, updateTopCount } from './entries.js';
-import { readSilentTopicFile, loadSilentTopic } from './loader.js';
+import { readSilentTopicFile, loadSilentTopic, loadLatestMonths, loadSpecificMonth } from './loader.js';
 import { resetMeta } from './meta-row.js';
 import { toast, confirmDialog, makeEscapable, openFullPage } from './ui.js';
 
@@ -44,17 +44,31 @@ async function jumpToEntry(api, nid, eid, stamp) {
     toast('正在加载静默话题…');
     try {
       await loadSilentTopic(target);
-      Store.rebuildIndex();
       resetMeta();
     } catch (err) {
       toast('静默话题加载失败：' + ((err && err.message) || err));
       return;
     }
+  } else if (target && !target._entriesLoaded && target._dir) {
+    try {
+      await loadLatestMonths(target);
+      resetMeta();
+    } catch (err) {
+      toast('话题加载失败：' + ((err && err.message) || err));
+      return;
+    }
   }
   /* 抽样 entry 是独立解析出来的，id 与真正加载后的 id 不同；
-     用 _writeStamp 找稳定目标。 */
+     用 _writeStamp 找稳定目标；若该记录在尚未加载的历史月份中，按需加载该月。 */
   if (target && stamp) {
-    const hit = target.entries.find(x => x._writeStamp === stamp);
+    let hit = target.entries.find(x => x._writeStamp === stamp);
+    if (!hit && target._allLoaded === false && /^\d{4}-\d{2}/.test(stamp)) {
+      try {
+        await loadSpecificMonth(target, stamp.slice(0, 7), true);
+        resetMeta();
+      } catch (e) {}
+      hit = target.entries.find(x => x._writeStamp === stamp);
+    }
     if (hit) eid = hit.id;
   }
   if (!eid) { toast('找不到这条记录'); return; }
@@ -65,12 +79,19 @@ async function jumpToEntry(api, nid, eid, stamp) {
 
 export function pickItPage() {
   const pool = [];
+  const lazyNodes = [];
   const silentNodes = [];
   walk(Store.root, n => {
-    if (n.silent && !n._entriesLoaded) silentNodes.push(n);
-    else for (const e of n.entries) pool.push({ e, n });
+    if (n.silent && !n._entriesLoaded) {
+      silentNodes.push(n);
+    } else if (!n.silent && n._allLoaded === false && Array.isArray(n._entryFiles) && n._entryFiles.length) {
+      lazyNodes.push(n);
+      for (const e of n.entries) pool.push({ e, n });
+    } else {
+      for (const e of n.entries) pool.push({ e, n });
+    }
   });
-  if (!pool.length && !silentNodes.length) { toast('还没有任何记录'); return; }
+  if (!pool.length && !lazyNodes.length && !silentNodes.length) { toast('还没有任何记录'); return; }
 
   let mode = 'random';          // 'random' | 'relations'
   let includeSilent = false;
@@ -93,8 +114,8 @@ export function pickItPage() {
   /* 静默话题抽样：每张卡独立随机选话题 + 月份文件，
      所以可能出现同一个月，也可能来自不同月份。
      只读一个月份文件，不把整个话题加载进 Store。 */
-  async function sampleSilent(count) {
-    const usable = silentNodes.filter(n => Array.isArray(n._entryFiles) && n._entryFiles.length);
+  async function sampleFromNodes(nodes, count) {
+    const usable = nodes.filter(n => Array.isArray(n._entryFiles) && n._entryFiles.length);
     const out = [], used = new Set();
     let attempts = 0;
     while (out.length < count && usable.length && attempts++ < count * 12) {
@@ -110,7 +131,7 @@ export function pickItPage() {
         used.add(key);
         out.push({ e, n, sampled: true });
       } catch (err) {
-        console.warn('[拾之] 静默话题抽样失败', n.title, file, err);
+        console.warn('[拾之] 按月随机抽样失败', n.title, file, err);
       }
     }
     return out;
@@ -118,19 +139,32 @@ export function pickItPage() {
 
   async function refreshPicked(api) {
     if (!includeSilent) {
-      picked = pickThree(pool);
+      if (lazyNodes.length) {
+        /* 懒加载库：跨全部非静默话题随机抽样（每张卡只读 1 个月份文件，不占内存） */
+        picked = await sampleFromNodes(lazyNodes, 3);
+        if (picked.length < 3 && pool.length) {
+          for (const it of pickThree(pool, 3 - picked.length)) picked.push(it);
+        }
+      } else {
+        picked = pickThree(pool);
+      }
     } else {
-      const sampled = await sampleSilent(3);
+      const sampled = await sampleFromNodes(silentNodes, 3);
       picked = [];
       if (sampled.length) {
         picked.push(sampled[Math.floor(Math.random() * sampled.length)]);
-        picked.push(...pickThree(pool, 2));
+        const rest = lazyNodes.length
+          ? await sampleFromNodes(lazyNodes, 2)
+          : pickThree(pool, 2);
+        picked.push(...rest);
         if (picked.length < 3) {
           for (const it of sampled) {
             if (picked.length >= 3) break;
             if (!picked.includes(it)) picked.push(it);
           }
         }
+      } else if (lazyNodes.length) {
+        picked = await sampleFromNodes(lazyNodes, 3);
       } else {
         picked = pickThree(pool);
       }

@@ -132,13 +132,32 @@ const Mutate = (() => {
   /**
    * 按 pinned 数组顺序返回存在的 entry。
    * 找不到的（被删/被移走）自动跳过。
+   * 利用 entries 按 createdAt 升序的特性做二分查找（O(P log N)，零分配），
+   * 避免滚动 rAF 每次构造全表 Map。
    */
+  function findEntryByMs(entries, ms) {
+    let lo = 0, hi = entries.length - 1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >>> 1;
+      const v = entries[mid].createdAt;
+      if (v === ms) return entries[mid];
+      if (v < ms) lo = mid + 1;
+      else hi = mid - 1;
+    }
+    /* 兜底：若数组未严格排序 */
+    for (let i = 0; i < entries.length; i++) {
+      if (entries[i].createdAt === ms) return entries[i];
+    }
+    return null;
+  }
+
   function pinnedEntries(node) {
     if (!node || !Array.isArray(node.pinned) || !node.pinned.length) return [];
-    const byMs = new Map(node.entries.map(e => [e.createdAt, e]));
+    const entries = node.entries;
+    if (!entries || !entries.length) return [];
     const out = [];
     for (const ms of node.pinned) {
-      const e = byMs.get(ms);
+      const e = findEntryByMs(entries, ms);
       if (e) out.push(e);
     }
     return out;

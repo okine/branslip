@@ -4,6 +4,7 @@ node_modules/
 # 构建产物
 src-tauri/target/
 src-tauri/gen/schemas/
+src-tauri/gen/android/.kotlin/
 
 # 本地缓存（Gradle 发行包 + 依赖，约 1 GB），不要提交
 .gradle-home/

@@ -24,6 +24,7 @@ import {
 import { ensureGlobalMeta } from './meta-row.js';
 import { captureScrollAnchor, restoreScrollAnchor } from './scroll-utils.js';
 import { dayKey, fmtDay, dayKeyOfEntry } from './format.js';
+import { loadLatestMonths } from './loader.js';
 /* ---------- 依赖注入 ---------- */
 let D = { renderAll: () => {} };
 export function wireMerge(h) { Object.assign(D, h); }
@@ -207,7 +208,50 @@ function scheduleMergedIdleLoad() {
 }
 /* ---------- 进入 / 退出 ---------- */
 
+let mergeLoadSeq = 0;
+
+/* 懒加载保护：进入时间流时，只为未加载的非静默话题按需加载最新 1 个月份
+   （全量合并时按最新月份倒序先加载最活跃的前 30 个话题），避免 400 万条直接拉崩。 */
+async function warmMergeTopics(sel, seq) {
+  const candidates = [];
+  const consider = n => {
+    if (!n || n.silent || n._entriesLoaded) return;
+    if (!n._dir || !Array.isArray(n._entryFiles) || !n._entryFiles.length) return;
+    candidates.push(n);
+  };
+  if (sel === 'all') walk(Store.root, consider);
+  else for (const id of (sel || [])) consider(Store.node(id));
+  if (!candidates.length) return;
+
+  candidates.sort((a, b) => {
+    const la = a._entryFiles[a._entryFiles.length - 1] || '';
+    const lb = b._entryFiles[b._entryFiles.length - 1] || '';
+    return lb.localeCompare(la);
+  });
+  const batch = sel === 'all' ? candidates.slice(0, 30) : candidates;
+  const CONC = 6;
+  let idx = 0;
+  let loadedAny = false;
+  await Promise.all(Array.from({ length: Math.min(CONC, batch.length) }, async () => {
+    while (idx < batch.length) {
+      if (seq !== mergeLoadSeq || !Store.ui.merged) return;
+      const n = batch[idx++];
+      try {
+        const r = await loadLatestMonths(n, { minEntries: 30, maxMonths: 1, skipEvict: true });
+        if (r && r.added > 0) loadedAny = true;
+      } catch (e) {}
+    }
+  }));
+  if (loadedAny && seq === mergeLoadSeq && Store.ui.merged) {
+    D.renderAll();
+    requestAnimationFrame(() => {
+      const sc = $('#entriesScroll'); if (sc) sc.scrollTop = sc.scrollHeight;
+    });
+  }
+}
+
 export function enterMerge(sel) {
+  const seq = ++mergeLoadSeq;
   Store.ui.merged = sel;
   Store.ui.editingEntry = null;
   closeSide();
@@ -217,9 +261,10 @@ export function enterMerge(sel) {
     const s = $('#entriesScroll'); if (s) s.scrollTop = s.scrollHeight;
   });
   if (!_mergeEscOff) _mergeEscOff = pushEsc(exitMerge);          // ★ 入栈
+  warmMergeTopics(sel, seq);
 }
 
-export function exitMerge() {
+export function exitMerge(opts) {
   Store.ui.merged = null;
   mergedList = [];
   mergedStart = 0;
@@ -228,7 +273,7 @@ export function exitMerge() {
   Store.ui.multiSelect.clear();
   Store.ui.lastMultiClick = null;
   const bar = $('#multiBar'); if (bar) bar.classList.remove('on');
-  D.renderAll();
+  if (!(opts && opts.skipRender)) D.renderAll();
   if (_mergeEscOff) { _mergeEscOff(); _mergeEscOff = null; }      // ★ 出栈
 }
 

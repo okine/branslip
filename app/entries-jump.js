@@ -28,12 +28,18 @@ import {
   captureScrollAnchor, restoreScrollAnchor,
 } from './scroll-utils.js';
 import { toast } from './ui.js';
-import { updateTopicMeta } from './io.js';
-import { enqueue } from './writer.js';
 import { dayKey, fmtStamp, dayKeyOfEntry } from './format.js';
 
 /* ---------- 依赖注入 ---------- */
-let D = { renderEntries: () => {} };
+let D = {
+  renderEntries: () => {},
+  onSliceLoaded: () => {},
+  hasOlderMonths: () => false,
+  hasNewerMonths: () => false,
+  loadOlderMonth: null,
+  loadNewerMonth: null,
+  ensureMonthForKey: null,
+};
 export function wireEntriesJump(h) { Object.assign(D, h); }
 
 /* ---------- 常量 / 模块状态 ---------- */
@@ -55,12 +61,61 @@ if (typeof window !== 'undefined') {
 }
 let laterIO = null;
 
-/* ---------- 滚动位置记忆 / 持久化 ---------- */
-const SCROLL_SAVE_MS = 2500;
+/* ---------- 滚动位置记忆 / 本机持久化（不写 _话题.json，避免 Syncthing 冲突） ---------- */
+const SCROLL_SAVE_MS = 1200;
+const SCROLL_LS_MAX = 500;
 let scrollSaveTimer = null;
 const scrollDirty = new Set();
-/* 每个话题的顶部锚点（内存里，flush 时一起落盘） */
+/* 每个话题的顶部锚点（内存里，flush 时写入 localStorage） */
 const anchorMemo = new Map();
+
+function scrollStorageKey() {
+  const d = Store.dir;
+  const tag = typeof d === 'string' ? d : ((d && d.name) ? d.name : 'default');
+  return 'shizhijian.scroll.v1:' + tag;
+}
+
+function scrollTopicKey(node) {
+  if (!node) return null;
+  return node.topicId || node._name || node.id || null;
+}
+
+function readLocalScrollMap() {
+  if (typeof localStorage === 'undefined') return null;
+  try {
+    const raw = localStorage.getItem(scrollStorageKey());
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return (parsed && typeof parsed === 'object') ? parsed : {};
+  } catch (e) { return null; }
+}
+
+function writeLocalScrollMap(map) {
+  if (typeof localStorage === 'undefined' || !map) return;
+  try {
+    const keys = Object.keys(map);
+    if (keys.length > SCROLL_LS_MAX) {
+      keys.sort((a, b) => (map[b]?.ts || 0) - (map[a]?.ts || 0));
+      const trimmed = {};
+      for (let i = 0; i < SCROLL_LS_MAX; i++) trimmed[keys[i]] = map[keys[i]];
+      localStorage.setItem(scrollStorageKey(), JSON.stringify(trimmed));
+      return;
+    }
+    localStorage.setItem(scrollStorageKey(), JSON.stringify(map));
+  } catch (e) {}
+}
+
+function readSavedScrollFor(node) {
+  const tk = scrollTopicKey(node);
+  if (tk) {
+    const map = readLocalScrollMap();
+    const rec = map && map[tk];
+    if (rec && Number.isFinite(rec.top)) return rec;
+  }
+  /* 兜底兼容旧版 _话题.json 里的只读 scroll 字段 */
+  if (node && node.scroll && Number.isFinite(node.scroll.top)) return node.scroll;
+  return null;
+}
 
 /* ---------- 手动排查工具 ----------
  * 自动加载只靠 armLoadEarlier 里的 IntersectionObserver（root=viewport）。
@@ -166,16 +221,32 @@ export function rememberScroll(nodeId, top) {
 export function recallScroll(nodeId, node) {
   const mem = Store.getScrollMemo(nodeId);
   if (mem != null) return mem;
-  if (node && node.scroll && Number.isFinite(node.scroll.top)) {
-    Store.setScrollMemo(nodeId, node.scroll.top);
-    return node.scroll.top;
+  const saved = readSavedScrollFor(node);
+  if (saved && Number.isFinite(saved.top)) {
+    Store.setScrollMemo(nodeId, saved.top);
+    return saved.top;
+  }
+  return null;
+}
+
+/** 取某个话题的顶部锚点（优先本次会话内存，再查本机 localStorage，最后兜底旧 _话题.json）。 */
+export function recallAnchor(nodeId, node) {
+  const mem = anchorMemo.get(nodeId);
+  if (mem && (mem.id || mem.blockId)) return mem;
+  const saved = readSavedScrollFor(node);
+  if (saved && (saved.blockId || saved.id)) {
+    return {
+      id: saved.id || '',
+      blockId: saved.blockId || '',
+      off: Number.isFinite(saved.off) ? saved.off : 0,
+    };
   }
   return null;
 }
 
 /* ---------- 顶部锚点：比"像素位置"更稳 ----------
- * 清缓存 / 重新分页后，同一条记录可能落在不同的 scrollTop 上，
- * 所以额外记「窗口最上面那条记录的 id + 它离视口上沿的像素偏移」。
+ * 清缓存 / 重启 / 懒加载重载后，entry.id 会重新生成，但 blockId 跨会话稳定；
+ * 所以同时记 id（同会话 O(1)）与 blockId（跨会话/重载精准还原）。
  */
 export function captureTopAnchor() {
   const sc = $('#entriesScroll'), box = $('#entries');
@@ -185,20 +256,41 @@ export function captureTopAnchor() {
     if (!el.classList.contains('entry-row')) continue;
     const r = el.getBoundingClientRect();
     if (r.bottom > scTop + 2) {
-      return { id: el.dataset.eid || '', off: Math.round(r.top - scTop) };
+      const eid = el.dataset.eid || '';
+      const hit = eid ? Store.entry(eid) : null;
+      const blockId = (hit && hit.e) ? Mutate.entryBlockId(hit.e) : '';
+      return { id: eid, blockId, off: Math.round(r.top - scTop) };
     }
   }
   return null;
 }
 
 export function restoreTopAnchor(anchor) {
-  if (!anchor || !anchor.id) return false;
+  if (!anchor || (!anchor.id && !anchor.blockId)) return false;
   const sc = $('#entriesScroll'), box = $('#entries');
   if (!sc || !box) return false;
   let el = null;
-  try {
-    el = box.querySelector('.entry-row[data-eid="' + anchor.id + '"]');
-  } catch (e) { return false; }
+  if (anchor.id) {
+    try {
+      el = box.querySelector('.entry-row[data-eid="' + anchor.id + '"]');
+    } catch (e) {}
+  }
+  if (!el && anchor.blockId) {
+    const curNode = Store.node(Store.ui.selectedId);
+    let targetEid = null;
+    const hit = Store.blockEntry(anchor.blockId);
+    if (hit && hit.e && (!curNode || hit.node === curNode)) {
+      targetEid = hit.e.id;
+    } else if (curNode) {
+      const i = Mutate.findEntryIndexByBlockId(curNode, anchor.blockId);
+      if (i >= 0) targetEid = curNode.entries[i].id;
+    }
+    if (targetEid) {
+      try {
+        el = box.querySelector('.entry-row[data-eid="' + targetEid + '"]');
+      } catch (e) {}
+    }
+  }
   if (!el) return false;
   const scTop = sc.getBoundingClientRect().top;
   const now = el.getBoundingClientRect().top - scTop;
@@ -223,7 +315,7 @@ function stopTopSettle() {
 }
 
 export function settleTopAnchor(anchor, frames, stillValid) {
-  if (!anchor || !anchor.id) return;
+  if (!anchor || (!anchor.id && !anchor.blockId)) return;
   stopTopSettle();
   const max = frames || 4;
   let n = 0, cancelled = false;
@@ -265,52 +357,75 @@ export function settleTopAnchor(anchor, frames, stillValid) {
 export function captureAnchorFor(nodeId) {
   if (!nodeId) return;
   const a = captureTopAnchor();
-  if (a && a.id) anchorMemo.set(nodeId, a);
+  if (a && (a.id || a.blockId)) anchorMemo.set(nodeId, a);
 }
 
 export function flushScroll(nodeId) {
   const id = nodeId || Store.ui.selectedId;
   if (!id || !scrollDirty.has(id)) return;
   const node = Store.node(id);
-  if (!node || !node._dir) { scrollDirty.delete(id); return; }
+  if (!node) { scrollDirty.delete(id); return; }
 
   const top = Store.getScrollMemo(id);
   if (top == null) { scrollDirty.delete(id); return; }
   const a = anchorMemo.get(id) || null;
   const sameTop = node.scroll && node.scroll.top === top;
-  const sameAnchor = !a || (node.scroll && node.scroll.id === a.id && node.scroll.off === a.off);
+  const sameAnchor = !a || (node.scroll &&
+    node.scroll.id === a.id &&
+    node.scroll.blockId === a.blockId &&
+    node.scroll.off === a.off);
   if (sameTop && sameAnchor) { scrollDirty.delete(id); return; }
 
   scrollDirty.delete(id);
   const patch = { top };
-  if (a && a.id) { patch.id = a.id; patch.off = a.off; }
-  enqueue(() => updateTopicMeta(node, { scroll: patch })).then(r => {
-    if (r.ok) node.scroll = patch;
-    else scrollDirty.add(id);   // 下次切换/隐藏时再试
-  });
+  if (a && (a.id || a.blockId)) {
+    if (a.id) patch.id = a.id;
+    if (a.blockId) patch.blockId = a.blockId;
+    patch.off = a.off || 0;
+  }
+  node.scroll = patch;
+
+  /* 只写本机 localStorage，不再改写话题目录的 _话题.json，避免 Syncthing 冲突文件 */
+  const tk = scrollTopicKey(node);
+  if (tk) {
+    const map = readLocalScrollMap();
+    if (map) {
+      map[tk] = {
+        top: patch.top,
+        blockId: patch.blockId || '',
+        off: patch.off || 0,
+        ts: Date.now(),
+      };
+      writeLocalScrollMap(map);
+    }
+  }
 }
 
 export function flushCurrentScroll() {
+  if (Store.ui.merged) return;
   const id = Store.ui.selectedId;
   const s = $('#entriesScroll');
   if (!id || !s) return;
   Store.setScrollMemo(id, s.scrollTop);
+  const a = captureTopAnchor();
+  if (a && (a.id || a.blockId)) anchorMemo.set(id, a);
   scrollDirty.add(id);
   flushScroll(id);
 }
 
 /**
- * 把"当前视图的实时位置 + 所有攒着没写的滚动位置"一次性写盘。
- * 清缓存 / 换目录 / 关闭前调用：滚动位置属于磁盘状态，不能跟内存缓存一起丢。
+ * 把"当前视图的实时位置 + 所有攒着没写的滚动位置"一次性写入本机缓存。
  */
 export function flushAllScroll() {
-  const id = Store.ui.selectedId;
-  const s = $('#entriesScroll');
-  if (id && s) {
-    Store.setScrollMemo(id, s.scrollTop);
-    const a = captureTopAnchor();
-    if (a && a.id) anchorMemo.set(id, a);
-    scrollDirty.add(id);
+  if (!Store.ui.merged) {
+    const id = Store.ui.selectedId;
+    const s = $('#entriesScroll');
+    if (id && s) {
+      Store.setScrollMemo(id, s.scrollTop);
+      const a = captureTopAnchor();
+      if (a && (a.id || a.blockId)) anchorMemo.set(id, a);
+      scrollDirty.add(id);
+    }
   }
   for (const nid of [...scrollDirty]) flushScroll(nid);
 }
@@ -328,10 +443,10 @@ export function clearScrollState() {
  * 找当前"跨过视口顶部"的第一个可见块。
  * 返回 { el, cut } —— cut=true 表示它被切了（顶部在视口之上）。
  */
-export function topCutItem() {
+export function topCutItem(preScRect) {
   const sc = $('#entriesScroll'), box = $('#entries');
   if (!sc || !box) return null;
-  const viewTop = sc.getBoundingClientRect().top;
+  const viewTop = preScRect ? preScRect.top : sc.getBoundingClientRect().top;
   for (const el of box.children) {
     if (!el.classList.contains('entry-row') &&
         !el.classList.contains('day-chip')) continue;
@@ -411,25 +526,30 @@ export function scrollToLatest() {
   settleBottom(s);
 }
 
-export function updateScrollBtn() {
-  const s = $('#entriesScroll');
-  if (!s) return;
-
+export function measureScrollBtn(sc, preScRect) {
+  const s = sc || $('#entriesScroll');
+  if (!s) return null;
   const dist = s.scrollHeight - s.scrollTop - s.clientHeight;
-
-  /* 到底按钮：离底部 > 200px 显示；定位窗口里即使内容不够高，
-     也要留下"向下箭头 → 回最新"的入口 */
-  const bottomBtn = $('#scrollBottomBtn');
   const hasLater = !!document.getElementById('loadLater');
-  if (bottomBtn) bottomBtn.classList.toggle('on', dist > 200 || hasLater);
-
-  /* 到顶按钮：顶部那条被切断才显示 */
-  const topBtn = $('#scrollTopBtn');
-  if (topBtn) {
-    if (s.scrollTop < 100) { topBtn.classList.remove('on'); return; }
-    const t = topCutItem();
-    topBtn.classList.toggle('on', !!(t && t.cut));
+  const showBottom = dist > 200 || hasLater;
+  let showTop = false;
+  if (s.scrollTop >= 100) {
+    const t = topCutItem(preScRect);
+    showTop = !!(t && t.cut);
   }
+  return { showBottom, showTop };
+}
+
+export function applyScrollBtn(st) {
+  if (!st) return;
+  const bottomBtn = $('#scrollBottomBtn');
+  if (bottomBtn) bottomBtn.classList.toggle('on', st.showBottom);
+  const topBtn = $('#scrollTopBtn');
+  if (topBtn) topBtn.classList.toggle('on', st.showTop);
+}
+
+export function updateScrollBtn() {
+  applyScrollBtn(measureScrollBtn());
 }
 
 if (typeof document !== 'undefined') {
@@ -494,11 +614,10 @@ function loadSlice(n, dir) {
   const anchor = captureScrollAnchor(sc, box);
   ensureGlobalMeta();
 
-  /* 跨切片第一条要不要显示"日期分隔"：拿切片外那一秒的日期做基准 */
+  /* 跨切片第一条要不要显示"日期分隔"：统一按前一条（start - 1）日期作基准，
+     避免向上切片把紧邻已渲染切片同一天的首条误压掉日期分隔条。 */
   let h = '';
-  let lastDay = earlier
-    ? (end < total ? dayKeyOfEntry(n.entries[end]) : '')
-    : (start > 0 ? dayKeyOfEntry(n.entries[start - 1]) : '');
+  let lastDay = start > 0 ? dayKeyOfEntry(n.entries[start - 1]) : '';
   let idx = 0;
 
   /* 切片里也要认变体：锚点在切片内 → 合并成翻页行；
@@ -537,17 +656,21 @@ function loadSlice(n, dir) {
       box.insertAdjacentHTML('afterbegin', h);
     }
     Store.ui.loadedStart = start;
+    const moreOlder = !!(D.hasOlderMonths && D.hasOlderMonths(n));
     if (sentinel) {
-      if (start === 0) sentinel.remove();
-      else sentinel.textContent = '向上滚动加载更早的记录 · 还有 ' + start + ' 条';
+      if (start === 0 && !moreOlder) sentinel.remove();
+      else if (start === 0) sentinel.textContent = '向上滚动加载更早月份的记录…';
+      else sentinel.textContent = '向上滚动加载更早的记录 · 还有 ' + start + ' 条' + (moreOlder ? '（及更早月份）' : '');
     }
   } else {
     if (sentinel) sentinel.insertAdjacentHTML('beforebegin', h);
     else box.insertAdjacentHTML('beforeend', h);
     Store.ui.loadedEnd = end;
+    const moreNewer = !!(D.hasNewerMonths && D.hasNewerMonths(n));
     if (sentinel) {
-      if (end === total) sentinel.remove();
-      else sentinel.textContent = '向下滚动加载更新的记录 · 还有 ' + (total - end) + ' 条';
+      if (end === total && !moreNewer) sentinel.remove();
+      else if (end === total) sentinel.textContent = '向下滚动加载更新月份的记录…';
+      else sentinel.textContent = '向下滚动加载更新的记录 · 还有 ' + (total - end) + ' 条' + (moreNewer ? '（及更新月份）' : '');
     }
   }
 
@@ -557,7 +680,68 @@ function loadSlice(n, dir) {
     sc.scrollTo({ top: oldTop + (newH - oldH), behavior: 'auto' });
   }
   hydrateImages(box);
+  if (typeof D.onSliceLoaded === 'function') D.onSliceLoaded();
   return true;
+}
+
+function triggerLoadOlderMonth(n, needImmediateSlice) {
+  if (!n || typeof D.loadOlderMonth !== 'function') return;
+  const sentinel = document.getElementById('loadEarlier');
+  if (sentinel && Store.ui.loadedStart === 0) {
+    sentinel.textContent = '正在读取更早月份…';
+  }
+  D.loadOlderMonth(n).then(res => {
+    if (currentViewNodeId() !== n.id) return;
+    if (res && res.added > 0 && needImmediateSlice) {
+      loadEarlier(n);
+    } else {
+      const s = document.getElementById('loadEarlier');
+      const moreOlder = !!(D.hasOlderMonths && D.hasOlderMonths(n));
+      if (s) {
+        if (Store.ui.loadedStart === 0 && !moreOlder) s.remove();
+        else if (Store.ui.loadedStart > 0) {
+          s.textContent = '向上滚动加载更早的记录 · 还有 ' + Store.ui.loadedStart + ' 条' +
+            (moreOlder ? '（及更早月份）' : '');
+        } else {
+          s.textContent = '向上滚动加载更早月份的记录…';
+        }
+      }
+    }
+    if (document.getElementById('loadEarlier')) armLoadEarlier(n);
+  }).catch(err => {
+    console.error('[loadOlderMonth] 失败', err);
+    if (document.getElementById('loadEarlier')) armLoadEarlier(n);
+  });
+}
+
+function triggerLoadNewerMonth(n, needImmediateSlice) {
+  if (!n || typeof D.loadNewerMonth !== 'function') return;
+  const sentinel = document.getElementById('loadLater');
+  if (sentinel && Store.ui.loadedEnd >= n.entries.length) {
+    sentinel.textContent = '正在读取更新月份…';
+  }
+  D.loadNewerMonth(n).then(res => {
+    if (currentViewNodeId() !== n.id) return;
+    if (res && res.added > 0 && needImmediateSlice) {
+      loadLater(n);
+    } else {
+      const s = document.getElementById('loadLater');
+      const moreNewer = !!(D.hasNewerMonths && D.hasNewerMonths(n));
+      if (s) {
+        if (Store.ui.loadedEnd >= n.entries.length && !moreNewer) s.remove();
+        else if (Store.ui.loadedEnd < n.entries.length) {
+          s.textContent = '向下滚动加载更新的记录 · 还有 ' + (n.entries.length - Store.ui.loadedEnd) + ' 条' +
+            (moreNewer ? '（及更新月份）' : '');
+        } else {
+          s.textContent = '向下滚动加载更新月份的记录…';
+        }
+      }
+    }
+    if (document.getElementById('loadLater')) armLoadLater(n);
+  }).catch(err => {
+    console.error('[loadNewerMonth] 失败', err);
+    if (document.getElementById('loadLater')) armLoadLater(n);
+  });
 }
 
 export function loadEarlier(n) {
@@ -571,10 +755,16 @@ export function loadEarlier(n) {
   if (currentViewNodeId() !== n.id) return;
 
   loadingEarlier = true;
+  let sliced = false;
   try {
-    loadSlice(n, 'earlier');
+    sliced = loadSlice(n, 'earlier');
   } finally {
     loadingEarlier = false;
+  }
+
+  /* 内存中已滑到顶部或余量不足 1 批，且磁盘还有更早月份 → 按月异步续读 */
+  if (D.hasOlderMonths && D.hasOlderMonths(n) && Store.ui.loadedStart < PAGING.chunk) {
+    triggerLoadOlderMonth(n, !sliced);
   }
 }
 
@@ -589,10 +779,15 @@ export function loadLater(n) {
   if (currentViewNodeId() !== n.id) return;
 
   loadingLater = true;
+  let sliced = false;
   try {
-    loadSlice(n, 'later');
+    sliced = loadSlice(n, 'later');
   } finally {
     loadingLater = false;
+  }
+
+  if (D.hasNewerMonths && D.hasNewerMonths(n) && (n.entries.length - Store.ui.loadedEnd) < PAGING.chunk) {
+    triggerLoadNewerMonth(n, !sliced);
   }
 }
 
@@ -646,10 +841,18 @@ export function armLoadLater(node) {
   laterIO = new IntersectionObserver(ents => {
     if (!ents.some(e => e.isIntersecting)) return;
     clearLaterObs();
-    const cur = Store.node(Store.ui.selectedId);
-    if (!cur || cur.id !== armedId) return;        /* 视图已经换了，不自绑 */
-    loadLater(cur);
-    if (document.getElementById('loadLater')) armLoadLater(cur);
+    try {
+      const cur = Store.node(Store.ui.selectedId);
+      if (!cur || cur.id !== armedId) return;        /* 视图已经换了，不自绑 */
+      loadLater(cur);
+    } catch (err) {
+      console.error('[loadLater] 出错', err);
+    } finally {
+      if (document.getElementById('loadLater')) {
+        const again = Store.node(Store.ui.selectedId);
+        if (again) armLoadLater(again);
+      }
+    }
   }, { root: null, rootMargin: '600px 0px', threshold: 0 });
   laterIO.observe(sentinel);
 }
@@ -683,11 +886,14 @@ export function scheduleIdleLoad(n) {
 
 /* ---------- 跳转 ---------- */
 
-/** 只把分页窗口换成"包含这条记录"的样子，不闪烁、不强制对齐（清缓存恢复用）。 */
-export function renderAroundEntry(node, eid) {
+/** 只把分页窗口换成"包含这条记录"的样子，不闪烁、不强制对齐（清缓存恢复用）。
+ *  opts.force = true 时强制重建窗口，避免清缓存后沿用旧图片/旧 DOM 状态。 */
+export function renderAroundEntry(node, eid, opts) {
   if (!node || !eid) return false;
-  const row = document.querySelector('#entries .entry-row[data-eid="' + eid + '"]');
-  if (row) return true;                       // 已经在当前窗口里
+  if (!(opts && opts.force)) {
+    const row = document.querySelector('#entries .entry-row[data-eid="' + eid + '"]');
+    if (row) return true;                       // 已经在当前窗口里
+  }
   if (typeof D.showAround !== 'function') return false;
   D.showAround(node, eid);
   return true;
@@ -748,25 +954,44 @@ export function jumpToRow(node, targetId) {
 }
 
 export function jumpToBlock(node, blockId) {
-  const tries = () => {
+  const tries = async () => {
     if (document.body.classList.contains('modal-open')) return;
-    const hit = Store.blockEntry(blockId);
+    let hit = Store.blockEntry(blockId);
     if (hit && hit.node === node) { jumpToRow(node, hit.e.id); return; }
-    /* 兼容旧数据/未建 block 索引的调用 */
-    const i = Mutate.findEntryIndexByBlockId(node, blockId);
+    let i = Mutate.findEntryIndexByBlockId(node, blockId);
     if (i >= 0) { jumpToRow(node, node.entries[i].id); return; }
+    /* 懒加载模式：blockId 以 YYYY-MM-DD_ 开头，按需加载目标月份（及相邻兜底月）再定位 */
+    if (node && !node._allLoaded && typeof D.ensureMonthForKey === 'function') {
+      const m = String(blockId || '').match(/^(\d{4}-\d{2})/);
+      if (m) {
+        try { await D.ensureMonthForKey(node, m[1], true); } catch (e) {}
+        if (document.body.classList.contains('modal-open')) return;
+        hit = Store.blockEntry(blockId);
+        if (hit && hit.node === node) { jumpToRow(node, hit.e.id); return; }
+        i = Mutate.findEntryIndexByBlockId(node, blockId);
+        if (i >= 0) { jumpToRow(node, node.entries[i].id); return; }
+      }
+    }
     toast('找不到那条记录');
   };
-  requestAnimationFrame(tries);
+  requestAnimationFrame(() => { tries(); });
 }
 
 export function jumpToStamp(node, stamp) {
-  const tries = () => {
+  const tries = async () => {
     if (document.body.classList.contains('modal-open')) return;
-    const t = node.entries.find(e => entryStamp(e) === stamp);
+    let t = node.entries.find(e => entryStamp(e) === stamp);
     if (t) { jumpToRow(node, t.id); return; }
-    /* 同上：内存里找不到，加载 DOM 分页也不会变出这条记录 */
+    if (node && !node._allLoaded && typeof D.ensureMonthForKey === 'function') {
+      const m = String(stamp || '').match(/^(\d{4}-\d{2})/);
+      if (m) {
+        try { await D.ensureMonthForKey(node, m[1], true); } catch (e) {}
+        if (document.body.classList.contains('modal-open')) return;
+        t = node.entries.find(e => entryStamp(e) === stamp);
+        if (t) { jumpToRow(node, t.id); return; }
+      }
+    }
     toast('找不到那条记录（可能已被删除）');
   };
-  requestAnimationFrame(tries);
+  requestAnimationFrame(() => { tries(); });
 }

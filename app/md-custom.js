@@ -73,6 +73,43 @@ function renderMathHTML(body, displayMode) {
   }
 }
 
+/* ── Telegram 风格内联链接：文字 (URL) —— 严格 O(N) 线性扫描，避免非贪婪正则回溯 ── */
+function replaceTgInlineLinks(t, put) {
+  if (!t.includes('(http')) return t;
+  const STOP_RE = /[\n()\[\]|]/;
+  let out = '';
+  let last = 0;
+  let idx = 0;
+  while ((idx = t.indexOf('(http', idx)) >= 0) {
+    /* 1. 检查 (http://... 或 (https://... 且存在合法闭合 ')' */
+    const afterParen = t.slice(idx + 1);
+    const um = /^(https?:\/\/[^\s)]+)\)/.exec(afterParen);
+    if (!um) { idx += 5; continue; }
+    const url = um[1];
+    const closeEnd = idx + 1 + um[0].length;
+
+    /* 2. '(' 前必须有至少一个非换行空白字符 */
+    let wsStart = idx;
+    while (wsStart > last && (t[wsStart - 1] === ' ' || t[wsStart - 1] === '\t')) wsStart--;
+    if (wsStart === idx) { idx = closeEnd; continue; }
+
+    /* 3. 向前找锚文本起点（不跨 \n ( ) [ ] | 且不超过 last） */
+    let textStart = wsStart;
+    while (textStart > last && !STOP_RE.test(t[textStart - 1])) textStart--;
+    if (textStart === wsStart) { idx = closeEnd; continue; }
+
+    const anchorText = t.slice(textStart, wsStart);
+    if (!anchorText.trim()) { idx = closeEnd; continue; }
+
+    out += t.slice(last, textStart);
+    out += put('<a class="md-link" href="' + esc(url) +
+      '" target="_blank" rel="noopener">' + esc(anchorText) + '</a>');
+    last = closeEnd;
+    idx = closeEnd;
+  }
+  return last ? (out + t.slice(last)) : t;
+}
+
 /* ---------- preprocess ---------- */
 
 export function preprocess(src, opts) {
@@ -158,9 +195,9 @@ export function preprocess(src, opts) {
       put('<span class="tg-sticker" title="贴纸">' + esc(emo || '贴纸') + '</span>'));
   }
 
-  /* ── blockquote 段落分隔 ── */
+  /* ── blockquote 段落分隔（单行匹配 O(N)，与多行连续匹配完全等价且无 O(K²) 回溯） ── */
   if (t.includes('>')) {
-    t = t.replace(/(^>.*(?:\n>.*)*)\n(?=[^>\n])/gm, '$1\n\n');
+    t = t.replace(/(^>.*)\n(?=[^>\n])/gm, '$1\n\n');
   }
 
   /* ── 镜像 ![[...]] —— 必须在普通引用之前 ── */
@@ -198,18 +235,9 @@ export function preprocess(src, opts) {
       });
   }
 
-  /* ── Telegram 风格内联链接：文字 (URL) ──
-   锚文本允许空格，但不含换行、圆括号、方括号、竖线 ——
-   换行会让一条消息横跨多行；括号是 URL 的包裹符号；方括号避开
-   已有 markdown 链接 [text](url)；竖线是 Telegram 复制时常用的分隔符。
-   非贪婪 +? 保证锚文本尽量短，遇到最靠近的 "(http..." 就停。 */
+  /* ── Telegram 风格内联链接：文字 (URL) ── */
   if (t.includes('(http')) {
-    t = t.replace(
-      /([^\n()\[\]|]+?)\s+\((https?:\/\/[^\s)]+)\)/g,
-      (m, text, url) =>
-        put('<a class="md-link" href="' + esc(url) +
-            '" target="_blank" rel="noopener">' + esc(text) + '</a>')
-    );
+    t = replaceTgInlineLinks(t, put);
   }
   /* ── #标签 ── */
   if (t.includes('#')) {
