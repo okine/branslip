@@ -67,7 +67,7 @@ export function branchHTML(n, depth, path) {
       (n.silent
         ? '<span class="row-count row-silent" title="静默话题：启动和搜索时不加载">' + I.muted + '</span>'
         : (n._allLoaded === false && Array.isArray(n._entryFiles) && n._entryFiles.length
-          ? '<span class="row-count" title="共 ' + n._entryFiles.length + ' 个月份文件（按需加载）">' + n._entryFiles.length + '月</span>'
+          ? '<span class="row-count" title="共 ' + n._entryFiles.length + ' 个月份文件（按需加载）">' +  '...</span>'
           : '<span class="row-count">' + (n.entries.length ? countLabel(n.entries.length) : '') + '</span>')) +
       '<button class="rbtn" data-act="more" title="更多操作">' + I.dots + '</button>' +
     '</div>' +

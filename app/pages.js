@@ -27,7 +27,9 @@ import { hydrateImages, unobserveImages } from './image.js';
 import { walk,stats } from './tree-utils.js';
 import { select } from './tree.js';
 import { renderEntries, updateTopCount } from './entries.js';
-import { readSilentTopicFile, loadSilentTopic, loadLatestMonths, loadSpecificMonth } from './loader.js';
+import {
+  readSilentTopicFile, loadSilentTopic, loadLatestMonths, loadSpecificMonth, monthKeyFromFile,
+} from './loader.js';
 import { resetMeta } from './meta-row.js';
 import { toast, confirmDialog, makeEscapable, openFullPage } from './ui.js';
 
@@ -354,13 +356,76 @@ export function pickItPage() {
 }
 
 /*-----------------------时之箭----------------------*/
+
+function monthRangeMs(mk, nowMs) {
+  const m = /^(\d{4})-(\d{2})$/.exec(String(mk || ''));
+  if (!m) return null;
+  const y = +m[1], mon = +m[2];
+  const start = new Date(y, mon - 1, 1).getTime();
+  const end = Math.min(nowMs, new Date(y, mon, 1).getTime() - 1);
+  if (!Number.isFinite(start) || !Number.isFinite(end)) return null;
+  return { start, end: Math.max(start, end) };
+}
+
+/**
+ * 收集时之箭要展示的根话题时间跨度（纯元数据 + 已加载条目，零磁盘 I/O）：
+ * 兼容阶段一按月懒加载——未打开的根话题按 _entryFiles 月份范围与子话题汇总推算起止时间，
+ * 避免懒启动时因 n.entries 为空导致时之箭打不开。
+ */
+export function collectTimeArrowTopics(rootChildren, nowMs = Date.now()) {
+  const topics = [];
+  for (const root of (rootChildren || [])) {
+    if (!root) continue;
+    let hasData = false;
+    let minMs = Infinity;
+    let maxMs = -Infinity;
+
+    const inspectNode = n => {
+      if (!n) return;
+      if (Array.isArray(n.entries) && n.entries.length) {
+        hasData = true;
+        const first = n.entries[0].createdAt;
+        const last = n.entries[n.entries.length - 1].createdAt;
+        if (Number.isFinite(first) && first > 0) minMs = Math.min(minMs, first);
+        if (Number.isFinite(last) && last > 0) maxMs = Math.max(maxMs, last);
+      }
+      if (Array.isArray(n._entryFiles) && n._entryFiles.length) {
+        hasData = true;
+        for (const fn of n._entryFiles) {
+          const mk = monthKeyFromFile(fn);
+          const r = mk ? monthRangeMs(mk, nowMs) : null;
+          if (!r) continue;
+          minMs = Math.min(minMs, r.start);
+          maxMs = Math.max(maxMs, r.end);
+        }
+      }
+    };
+
+    inspectNode(root);
+    walk(root, inspectNode);
+    if (!hasData) continue;
+
+    const tidMs = root.topicId ? parseStamp(root.topicId) : null;
+    const validTid = Number.isFinite(tidMs) && tidMs > 0 ? tidMs : null;
+
+    let startMs = Number.isFinite(minMs) ? minMs : validTid;
+    if (validTid != null && startMs != null) startMs = Math.min(startMs, validTid);
+    let endMs = Number.isFinite(maxMs) ? maxMs : (validTid != null ? Math.max(validTid, nowMs) : startMs);
+
+    if (!Number.isFinite(startMs) || !Number.isFinite(endMs)) continue;
+    if (endMs < startMs) endMs = startMs;
+    topics.push({ node: root, startMs, endMs });
+  }
+  return topics;
+}
+
 export async function openTimeArrow() {
   /* ── 0. 数据量提示 ── */
   const total = stats().e;
   if (total > 3000) {
     const ok = await confirmDialog(
       '打开时之箭',
-      '当前有 ' + total + ' 条记录，首次打开可能卡顿。要继续吗？',
+      '当前已加载 ' + total + ' 条记录，首次打开可能卡顿。要继续吗？',
       { okText: '继续', cancelText: '取消' }
     );
     if (!ok) return;
@@ -369,21 +434,14 @@ export async function openTimeArrow() {
   /*const dataStart = Math.min(...topics.map(t => t.startMs));
   const rangeStart = /* 从区间数据里读 ;
   const globalStart = Math.min(dataStart, rangeStart); */   //等待未来的区间功能
-  /* ── 1. 收集根话题 ── */
-  const topics = [];
-  for (const n of Store.root.children) {
-    if (!n.entries.length) continue;
-    const startMs = n.topicId
-      ? (parseStamp(n.topicId) || n.entries[0].createdAt)
-      : n.entries[0].createdAt;
-    const endMs = n.entries[n.entries.length - 1].createdAt;
-    topics.push({ node: n, startMs, endMs });
-  }
+  /* ── 1. 收集根话题（兼容懒加载，无需先打开根话题） ── */
+  const nowMs = Date.now();
+  const topics = collectTimeArrowTopics(Store.root.children, nowMs);
   if (!topics.length) { toast('还没有任何记录'); return; }
 
   /* ── 2. 时间范围 ── */
   const globalStart = Math.min(...topics.map(t => t.startMs));
-  const globalEnd = Date.now();
+  const globalEnd = Math.max(nowMs, ...topics.map(t => t.endMs));
   const spanMs = Math.max(1, globalEnd - globalStart);
 
   /* ── 3. 轨道分配 ── */
@@ -405,7 +463,7 @@ export async function openTimeArrow() {
   let ZOOM=1
   const LOGICAL_W = window.innerWidth;    // 逻辑宽（画布坐标系）
   const axisX = LOGICAL_W / 2;
-  const H = Math.max(window.innerHeight - 120, spanPx(spanMs));
+  const H = Math.min(24000, Math.max(window.innerHeight - 120, spanPx(spanMs)));
 
   const yOf = ms => padTop + (ms - globalStart) / spanMs * (H - padTop - padBottom);
   const xOf = track => {

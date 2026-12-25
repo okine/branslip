@@ -36,7 +36,7 @@ import {
   toast, runTopEsc, confirmDialog, openSide, openMenuAt, toggleMenu
 } from './ui.js';
 import { scanChildren, rescanFromDisk, wireLoader, loadSpecificMonth } from './loader.js';
-import { enqueue, waitForIdle, installExitGuard } from './writer.js';
+import { enqueue, waitForIdle, installExitGuard, refreshStatusStats } from './writer.js';
 import {
   findNode, findByPath, pathOf, pOf, findTopicByRefId, collapseAll,
 } from './tree-utils.js';
@@ -499,6 +499,7 @@ wireLoader({
     if (node) clearURLCacheFor(node.id);
     resetMeta();
   },
+  onEntriesChanged: refreshStatusStats,
   resetMeta, toast, confirmDialog,
 });
 installExitGuard();

@@ -182,6 +182,20 @@ export function enqueue(fn) {
   return handle;
 }
 
+function formatSavedStatus(st) {
+  if (!st) return '已保存';
+  return '已保存 · ' + st.t + ' 个话题 · 已加载 ' + st.e + ' 条记录';
+}
+
+/** 仅刷新页脚的已加载记录数（懒加载 / 翻月 / 加载或卸载静默话题 / LRU 回收后调用），不打断进行中或报错状态。 */
+export function refreshStatusStats() {
+  const st = stats();
+  lastStats = st;
+  if (!Store.fs.ready || Store.fs.hasError || Store.fs.pending > 0 || (Store.fs.busyOps || 0) > 0) return;
+  const txt = $('#saveText');
+  if (txt) txt.textContent = formatSavedStatus(st);
+}
+
 export function setStatus(s, st) {
   const dot = $('#saveDot'), txt = $('#saveText');
   if (!dot) return;
@@ -207,9 +221,7 @@ export function setStatus(s, st) {
     dot.style.animation = '';
     dot.title = '';
     txt.style.cursor = '';
-    txt.textContent = use
-      ? ('已保存 · ' + use.t + ' 个话题 · ' + use.e + ' 条记录')
-      : '已保存';
+    txt.textContent = formatSavedStatus(use);
     return;
   }
 

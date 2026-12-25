@@ -8,8 +8,10 @@ const { Store } = await import('../store.js');
 const { Mutate } = await import('../mutate.js');
 const {
   scanDir, loadLatestMonths, loadOlderMonth, loadNewerMonth, loadSpecificMonth,
-  hasOlderMonths, hasNewerMonths, loadSilentTopic, unloadSilentTopic, evictOldTopics,
+  hasOlderMonths, hasNewerMonths, loadSilentTopic, unloadSilentTopic, evictOldTopics, wireLoader,
 } = await import('../loader.js');
+const { refreshStatusStats } = await import('../writer.js');
+const { collectTimeArrowTopics } = await import('../pages.js');
 const { writeMonthFile, findOrphanAttachments } = await import('../io.js');
 const {
   rememberScroll, flushScroll, flushCurrentScroll, recallScroll, recallAnchor, clearScrollState,
@@ -316,4 +318,80 @@ test('Phase1-scroll: flushScroll 写入 localStorage 且绝不修改 _话题.jso
     if (prevLS === undefined) delete globalThis.localStorage;
     else globalThis.localStorage = prevLS;
   }
+});
+
+/* ---------- 7. 页脚已加载记录数随静默加载 / 卸载实时更新 ---------- */
+
+test('Phase1-footer: 加载与卸载静默话题时自动刷新页脚已加载记录数', async () => {
+  const dir = memDir('静默计数', {
+    '_话题.json': JSON.stringify({ createdAt: '2026-01-01 00:00:00.000+08:00', silent: true }),
+    '_记录-2026-12.md': makeMonthMd('静默计数', '2026-12', [
+      ['2026-12-01 09:00:00.000+08:00', '条1'],
+      ['2026-12-02 09:00:00.000+08:00', '条2'],
+      ['2026-12-03 09:00:00.000+08:00', '条3'],
+    ]),
+  });
+  const node = await scanDir(dir, '静默计数', { lazy: true });
+  Store.root.children = [node];
+  Store.rebuildIndex();
+  Store.fs.ready = true;
+  Store.fs.hasError = false;
+  Store.fs.pending = 0;
+  Store.fs.busyOps = 0;
+
+  const fakeSaveText = { textContent: '' };
+  const origQS = document.querySelector;
+  document.querySelector = sel => (sel === '#saveText' ? fakeSaveText : origQS.call(document, sel));
+  wireLoader({ onEntriesChanged: refreshStatusStats });
+
+  try {
+    refreshStatusStats();
+    assert.equal(fakeSaveText.textContent, '已保存 · 1 个话题 · 已加载 0 条记录');
+
+    await loadSilentTopic(node);
+    assert.equal(fakeSaveText.textContent, '已保存 · 1 个话题 · 已加载 3 条记录');
+
+    unloadSilentTopic(node);
+    assert.equal(fakeSaveText.textContent, '已保存 · 1 个话题 · 已加载 0 条记录');
+  } finally {
+    document.querySelector = origQS;
+    wireLoader({ onEntriesChanged: null });
+  }
+});
+
+/* ---------- 8. 时之箭兼容懒加载（未打开根话题与纯容器根话题都能展示） ---------- */
+
+test('Phase1-timeArrow: 懒启动未加载 entries 时仍能按 _entryFiles 与子话题收集时之箭数据', async () => {
+  const subDir = memDir('子群', {
+    '_话题.json': JSON.stringify({ createdAt: '2026-05-01 00:00:00.000+08:00' }),
+    '_记录-2023-03.md': makeMonthMd('子群', '2023-03', [
+      ['2023-03-10 10:00:00.000+08:00', '2023旧消息'],
+    ]),
+  });
+  const containerDir = memDir('QQ总集', {
+    '_话题.json': JSON.stringify({ createdAt: '2026-05-01 00:00:00.000+08:00' }),
+    '子群': subDir,
+  });
+  const directDir = memDir('日记', {
+    '_话题.json': JSON.stringify({ createdAt: '2025-01-01 00:00:00.000+08:00' }),
+    '_记录-2025-02.md': makeMonthMd('日记', '2025-02', [
+      ['2025-02-01 08:00:00.000+08:00', '一条日记'],
+    ]),
+  });
+  const emptyDir = memDir('空话题', {
+    '_话题.json': JSON.stringify({ createdAt: '2026-01-01 00:00:00.000+08:00' }),
+  });
+
+  const nContainer = await scanDir(containerDir, 'QQ总集', { lazy: true });
+  const nDirect = await scanDir(directDir, '日记', { lazy: true });
+  const nEmpty = await scanDir(emptyDir, '空话题', { lazy: true });
+
+  const nowMs = Date.parse('2026-12-24T12:00:00.000+08:00');
+  const topics = collectTimeArrowTopics([nContainer, nDirect, nEmpty], nowMs);
+  assert.equal(topics.length, 2, '空话题跳过，有记录文件的容器根话题和直属根话题都应出现');
+  assert.deepEqual(topics.map(t => t.node.title), ['QQ总集', '日记']);
+  for (const t of topics) {
+    assert.ok(t.startMs <= t.endMs, '起止时间顺序必须合法');
+  }
+  assert.equal(new Date(topics[0].startMs).getFullYear(), 2023, '应从子话题最早月份正确推算起点');
 });

@@ -327,6 +327,7 @@ function mergeParsedIntoNode(node, parsed, fn) {
   node._lastAccessAt = Date.now();
   node._idxOf = null;
   node._foldMsIdx = null;
+  try { PORTS.onEntriesChanged?.(); } catch (e) {}
   return { added: addedList.length, insertedBefore };
 }
 
@@ -557,6 +558,7 @@ export function unloadTopicEntries(node) {
   node._idxOf = null;
   node._foldMsIdx = null;
   try { PORTS.onEvictTopic?.(node); } catch (e) {}
+  try { PORTS.onEntriesChanged?.(); } catch (e) {}
   return count;
 }
 
