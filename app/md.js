@@ -58,8 +58,13 @@ marked.use({
       const inner = this.parser.parse(tokens);
       const plainLen = inner.replace(/<[^>]*>/g, '').length;
       const lines = (inner.match(/\n/g) || []).length + 1;
-      const cls = (lines > 5 || plainLen > 200) ? ' collapsible' : '';
-      return '<blockquote class="md-quote' + cls + '">' + inner + '</blockquote>';
+      if (lines > 5 || plainLen > 200) {
+        return '<blockquote class="md-quote collapsible">' +
+          '<div class="md-quote-body">' + inner + '</div>' +
+          '<div class="md-quote-toggle" aria-hidden="true"></div>' +
+        '</blockquote>';
+      }
+      return '<blockquote class="md-quote">' + inner + '</blockquote>';
     },
     link({ href, title, tokens }) {
       const text = this.parser.parseInline(tokens);

@@ -10,7 +10,7 @@ const {
   renderMD, hydratePendingMirrorEls, invalidateMirrorCache, clearMirrorCache, clearMDCache,
 } = await import('../md.js');
 const { renderEntryBody } = await import('../entries-render.js');
-const { loadStickerStub } = await import('../image.js');
+const { loadStickerStub, resetImageHydration } = await import('../image.js');
 
 function memDir(name, initFiles = {}, readLog = null) {
   const files = new Map();
@@ -264,6 +264,21 @@ test('sticker-click-load: 渲染为 emoji + 下载 SVG 占位按钮，点击后�
     assert.ok(fallback);
     assert.equal(fallback.className, 'tg-sticker');
     assert.equal(fallback.textContent, '🐱');
+
+    /* 清缓存调用 resetImageHydration 时，已展开贴纸应还原为 .sticker-stub，不留失效 blob 裂图 */
+    let reverted = null;
+    const loadedStickerImg = {
+      alt: 'sticker:⭐',
+      dataset: { path: 'attachments/star.webp', stickerLoaded: '1' },
+      removeAttribute() {},
+      classList: { remove() {} },
+      replaceWith: el => { reverted = el; },
+    };
+    resetImageHydration({ querySelectorAll: sel => (sel === 'img.eimg' ? [loadedStickerImg] : []) });
+    assert.ok(reverted);
+    assert.equal(reverted.className, 'sticker-stub');
+    assert.equal(reverted.dataset.stickerSrc, 'attachments/star.webp');
+    assert.match(reverted.innerHTML, /⭐/);
   } finally {
     URL.createObjectURL = prevCreateObjURL;
     URL.revokeObjectURL = prevRevokeObjURL;

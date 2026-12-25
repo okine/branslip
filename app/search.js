@@ -53,7 +53,10 @@ const state = {
   scanning: false,
   scanDone: 0,
   scanTotal: 0,
+  scanCapped: false,
 };
+
+const DISK_SCAN_MAX_HITS = 2000;
 
 let els = null;
 let callbacks = null;
@@ -543,6 +546,9 @@ export async function scanUnloadedSubtree(scopeNode, q, opts) {
   const seenKeys = opts.seenKeys || new Set();
   const isStale = opts.isStale || (() => false);
   const onBatch = opts.onBatch || null;
+  const maxHits = Number.isFinite(opts.maxHits) && opts.maxHits > 0
+    ? Math.floor(opts.maxHits)
+    : DISK_SCAN_MAX_HITS;
 
   const needText = q.terms.length > 0 || q.phrases.length > 0 || q.exclude.length > 0;
   const jobs = [];
@@ -568,18 +574,19 @@ export async function scanUnloadedSubtree(scopeNode, q, opts) {
   const collected = [];
   let doneFiles = 0;
   let dirty = false;
+  let capped = false;
   let lastPaint = Date.now();
 
-  if (onBatch) onBatch({ done: 0, total: totalFiles, added: [], finished: false });
+  if (onBatch) onBatch({ done: 0, total: totalFiles, added: [], finished: false, capped: false });
 
-  for (const job of jobs) {
+  outer: for (const job of jobs) {
     if (isStale()) return collected;
     if (q.pinned) {
       try { await ensureTopicMetaLoaded(job.node); } catch (e) {}
       if (isStale()) return collected;
       if (!job.node.pinned || !job.node.pinned.length) {
         doneFiles += job.files.length;
-        if (onBatch) onBatch({ done: doneFiles, total: totalFiles, added: [], finished: false });
+        if (onBatch) onBatch({ done: doneFiles, total: totalFiles, added: [], finished: false, capped: false });
         continue;
       }
     }
@@ -608,18 +615,29 @@ export async function scanUnloadedSubtree(scopeNode, q, opts) {
         const hit = { doc: d };
         collected.push(hit);
         batchHits.push(hit);
+        if (collected.length >= maxHits) {
+          capped = true;
+          break;
+        }
       }
       doneFiles++;
       if (batchHits.length) dirty = true;
 
+      if (capped) {
+        if (onBatch) {
+          onBatch({ done: doneFiles, total: totalFiles, added: batchHits, finished: true, capped: true });
+        }
+        break outer;
+      }
+
       const now = Date.now();
       if (onBatch && (dirty && (now - lastPaint >= 120 || doneFiles === totalFiles) || (doneFiles % 8 === 0))) {
-        onBatch({ done: doneFiles, total: totalFiles, added: batchHits, finished: false });
+        onBatch({ done: doneFiles, total: totalFiles, added: batchHits, finished: false, capped: false });
         dirty = false;
         lastPaint = now;
       } else if (batchHits.length && onBatch) {
         /* 确保每一批新增结果都交给调用方合并，不漏掉 */
-        onBatch({ done: doneFiles, total: totalFiles, added: batchHits, finished: false, silentRender: true });
+        onBatch({ done: doneFiles, total: totalFiles, added: batchHits, finished: false, capped: false, silentRender: true });
       }
 
       if (doneFiles % 4 === 0 && doneFiles < totalFiles) {
@@ -628,8 +646,8 @@ export async function scanUnloadedSubtree(scopeNode, q, opts) {
     }
   }
 
-  if (!isStale() && onBatch) {
-    onBatch({ done: doneFiles, total: totalFiles, added: [], finished: true });
+  if (!isStale() && !capped && onBatch) {
+    onBatch({ done: doneFiles, total: totalFiles, added: [], finished: true, capped: false });
   }
   return collected;
 }
@@ -735,6 +753,8 @@ function scopeHintHTML() {
 
   if (state.scanning && state.scanTotal > 0) {
     parts.push('<span class="search-scan-progress">扫描磁盘 ' + state.scanDone + '/' + state.scanTotal + '…</span>');
+  } else if (state.scanCapped) {
+    parts.push('<span class="search-scan-progress">磁盘命中已达上限（' + DISK_SCAN_MAX_HITS + ' 条），建议补充关键词或日期范围</span>');
   }
 
   return '<div class="search-scope-hint">' + parts.join(' · ') + '</div>';
@@ -825,6 +845,7 @@ function executeQuery(gen) {
   state.scanning = false;
   state.scanDone = 0;
   state.scanTotal = 0;
+  state.scanCapped = false;
 
   const docs = runQuery(scopeInfo);
   const needDiskScan = !!(scopeInfo && scopeInfo.unloadedCount > 0);
@@ -844,10 +865,11 @@ function executeQuery(gen) {
     docById,
     seenKeys,
     isStale: () => gen !== state.generation,
-    onBatch: ({ done, total, added, finished, silentRender }) => {
+    onBatch: ({ done, total, added, finished, capped, silentRender }) => {
       if (gen !== state.generation) return;
       state.scanDone = done;
       state.scanTotal = total;
+      if (capped) state.scanCapped = true;
       if (added && added.length) {
         state.entries.push(...added);
         sortEntryHits(state.entries);
@@ -885,6 +907,7 @@ export function runSearch() {
   state.scanning = false;
   state.scanDone = 0;
   state.scanTotal = 0;
+  state.scanCapped = false;
   if (!hasQuery(state.parsed)) { clearSearch(); return; }
 
   showPanel(true);
@@ -909,6 +932,7 @@ export function clearSearch() {
   state.scanning = false;
   state.scanDone = 0;
   state.scanTotal = 0;
+  state.scanCapped = false;
   if (els?.input) els.input.value = '';
   if (els?.panel) els.panel.innerHTML = '';
   showPanel(false);

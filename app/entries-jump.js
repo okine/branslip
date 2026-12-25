@@ -144,10 +144,11 @@ export function maybeLoadEarlier(force) {
   if (Store.ui.merged) return 'merged';
   const id = Store.ui.selectedId;
   if (!id) return 'no-topic';
-  if (Store.ui.loadedStart <= 0) return 'all-loaded';
 
   const n = Store.node(id);
   if (!n) return 'no-node';
+  const hasOlder = !!(D.hasOlderMonths && D.hasOlderMonths(n));
+  if (Store.ui.loadedStart <= 0 && !hasOlder) return 'all-loaded';
 
   const scEl = document.getElementById('entriesScroll');
   const sentinel = document.getElementById('loadEarlier');
@@ -605,7 +606,10 @@ function loadSlice(n, dir) {
   } else {
     sentinel = $('#loadLater');
     start = Store.ui.loadedEnd;
-    if (start >= total) { if (sentinel) sentinel.remove(); return false; }
+    if (start >= total) {
+      if (sentinel && !(D.hasNewerMonths && D.hasNewerMonths(n))) sentinel.remove();
+      return false;
+    }
     end = Math.min(total, start + PAGING.chunk);
   }
 
@@ -745,14 +749,14 @@ function triggerLoadNewerMonth(n, needImmediateSlice) {
 }
 
 export function loadEarlier(n) {
-  if (!n) return;
-  if (loadingEarlier) return;
+  if (!n) return false;
+  if (loadingEarlier) return false;
 
   /* ★ 必须保证"正在看的"就是 n。
      Store.ui.loadedStart 是渲染期写下的单例下标，不带话题身份；
      若拿 A 的下标区间去索引 B 的 entries，会把 B 的一段记录
      插进当前话题的 DOM 里。 */
-  if (currentViewNodeId() !== n.id) return;
+  if (currentViewNodeId() !== n.id) return false;
 
   loadingEarlier = true;
   let sliced = false;
@@ -765,7 +769,9 @@ export function loadEarlier(n) {
   /* 内存中已滑到顶部或余量不足 1 批，且磁盘还有更早月份 → 按月异步续读 */
   if (D.hasOlderMonths && D.hasOlderMonths(n) && Store.ui.loadedStart < PAGING.chunk) {
     triggerLoadOlderMonth(n, !sliced);
+    return !sliced;
   }
+  return false;
 }
 
 export function clearEarlierObs() {
@@ -775,8 +781,8 @@ export function clearEarlierObs() {
 /* ---------- 向下加载（直接定位窗口用） ---------- */
 
 export function loadLater(n) {
-  if (!n || loadingLater) return;
-  if (currentViewNodeId() !== n.id) return;
+  if (!n || loadingLater) return false;
+  if (currentViewNodeId() !== n.id) return false;
 
   loadingLater = true;
   let sliced = false;
@@ -788,7 +794,9 @@ export function loadLater(n) {
 
   if (D.hasNewerMonths && D.hasNewerMonths(n) && (n.entries.length - Store.ui.loadedEnd) < PAGING.chunk) {
     triggerLoadNewerMonth(n, !sliced);
+    return !sliced;
   }
+  return false;
 }
 
 export function clearLaterObs() {
@@ -808,16 +816,16 @@ export function armLoadEarlier(node) {
   earlierIO = new IntersectionObserver(ents => {
     if (!ents.some(e => e.isIntersecting)) return;
     clearEarlierObs();
+    let awaitingMonth = false;
     try {
       const cur = Store.node(Store.ui.selectedId);
       if (!cur || cur.id !== armedId) return;      /* 视图已经换了，不自绑 */
-      loadEarlier(cur);
+      awaitingMonth = !!loadEarlier(cur);
     } catch (err) {
       console.error('[loadEarlier] 出错', err);
     } finally {
-      /* ★ 不管这次成没成，只要还有更早的记录就重新挂上观察器。
-         否则抛一次错/提前 return 就永久失去加载能力。 */
-      if (document.getElementById('loadEarlier')) {
+      /* 正在等异步月份读盘时由 triggerLoadOlderMonth().then/.catch 负责重挂，避免读盘期间空转重建 Observer */
+      if (!awaitingMonth && document.getElementById('loadEarlier')) {
         const again = Store.node(Store.ui.selectedId);
         if (again) armLoadEarlier(again);
       }
@@ -841,14 +849,15 @@ export function armLoadLater(node) {
   laterIO = new IntersectionObserver(ents => {
     if (!ents.some(e => e.isIntersecting)) return;
     clearLaterObs();
+    let awaitingMonth = false;
     try {
       const cur = Store.node(Store.ui.selectedId);
       if (!cur || cur.id !== armedId) return;        /* 视图已经换了，不自绑 */
-      loadLater(cur);
+      awaitingMonth = !!loadLater(cur);
     } catch (err) {
       console.error('[loadLater] 出错', err);
     } finally {
-      if (document.getElementById('loadLater')) {
+      if (!awaitingMonth && document.getElementById('loadLater')) {
         const again = Store.node(Store.ui.selectedId);
         if (again) armLoadLater(again);
       }

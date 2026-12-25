@@ -60,6 +60,7 @@ import {
   setReply, refreshPreview, wireComposer, setRelevance,
 } from './composer.js';
 import { wireTrash } from './trash.js';
+import { wireMdViewer } from './md-viewer.js';
 import { hideRefPreview } from './ref-preview.js';
 import { wireImage, clearURLCacheFor } from './image.js';
 import { initFixedButtons, syncFixedButtons } from './fixed-buttons.js';
@@ -492,6 +493,7 @@ wireComposer({ renderAll });
 wireMerge({ renderAll });
 wireImage({ jumpToRow });
 wireBoot({ renderAll });
+wireMdViewer({ renderAll });
 wireLoader({
   renderAll, select, enqueue, waitForIdle,
   clearCaches: () => clearRuntimeCaches(),

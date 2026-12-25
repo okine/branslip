@@ -31,6 +31,7 @@ import { setDialogueEnabled } from './entries-render.js';
 import { initTheme, theme } from './theme.js';
 import { toast, confirmDialog } from './ui.js';
 import { pickDirectory } from './picker.js';
+import { checkPendingExternalFile } from './md-viewer.js';
 
 const ANDROID_ROOT = '/storage/emulated/0';
 
@@ -323,6 +324,12 @@ export async function boot() {
   console.log('### boot.js', new Date().toLocaleTimeString(), '###');
   installMathOverflowWatcher();
   history.replaceState({ root: true }, '');
+
+  /* 系统「打开方式」传入的外部 .md 查看入口（冷启动拉取 + Android 热启动回调） */
+  if (typeof window !== 'undefined') {
+    window.__shOpenExternalFile = () => { checkPendingExternalFile(); };
+  }
+  checkPendingExternalFile();
 
   /* ── Tauri 分支：从 localStorage 读上次路径 ──
      有记录也只显示「继续使用」按钮，不自动进入 —— 由用户决定这次用哪个文件夹。 */

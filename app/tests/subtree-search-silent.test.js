@@ -172,6 +172,15 @@ test('subtree-search: scanUnloadedSubtree 扫非静默未加载月份、跳过�
   assert.equal(hitsPinned.length, 1);
   assert.equal(hitsPinned[0].doc.e.text, '2025置顶星光');
   assert.equal(hitsPinned[0].doc.fileName, '_记录-2025-06.md');
+
+  /* 命中上限保护：达到 maxHits 后立即停止继续扫盘并回报 capped=true */
+  let sawCapped = false;
+  const hitsCapped = await scanUnloadedSubtree(root, parseQuery('星光'), {
+    maxHits: 2,
+    onBatch: b => { if (b.capped) sawCapped = true; },
+  });
+  assert.equal(hitsCapped.length, 2, '达到 maxHits 上限应截断');
+  assert.equal(sawCapped, true, '应通知调用方命中已达上限');
 });
 
 /* ---------- 3. 分割静默菜单与子树批量静默 ---------- */

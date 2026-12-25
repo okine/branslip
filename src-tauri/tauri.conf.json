@@ -23,6 +23,15 @@
   "bundle": {
     "active": true,
     "targets": ["nsis"],
+    "fileAssociations": [
+      {
+        "ext": ["md", "markdown"],
+        "name": "Markdown 文档",
+        "description": "使用 时枝笺 查看 Markdown 文档",
+        "mimeType": "text/markdown",
+        "role": "Viewer"
+      }
+    ],
     "android": {
       "minSdkVersion": 24,
       "versionCode": 100605

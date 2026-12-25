@@ -14,7 +14,8 @@ import { imageRefs, hydrateMirrors, resetMirrorObserver, unobserveMirrors } from
 import { fmtDay, fmtTime } from './format.js';
 import { openLightbox, toast } from './ui.js';
 import { scrollIntoViewIn, flashEl } from './scroll-utils.js'
-import {$} from './utils.js'
+import { $, esc } from './utils.js'
+import { I } from './icons.js'
 
 const MAX_EDGE = 2560;
 
@@ -169,7 +170,23 @@ resetImgObserver();   // 首次建立
       /* 观察器已经重建，所有旧 img 都要重新登记，包括还没加载的。 */
       hydratedSet.delete(img);
       if (!img.dataset.path) continue;
-      if (img.dataset.stickerLoaded === '1' || String(img.alt || '').startsWith('sticker:')) continue;
+      if (img.dataset.stickerLoaded === '1' || String(img.alt || '').startsWith('sticker:')) {
+        /* 已展开贴纸的 ObjectURL 已被 revoke：还原回点击加载按钮，避免残留裂图 */
+        const alt = String(img.alt || 'sticker:');
+        const emoji = alt.replace(/^sticker:/, '').trim() || '贴纸';
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'sticker-stub';
+        btn.dataset.stickerSrc = img.dataset.path;
+        btn.dataset.stickerAlt = alt;
+        btn.title = '点击加载贴纸';
+        if (typeof btn.setAttribute === 'function') btn.setAttribute('aria-label', '点击加载贴纸');
+        btn.innerHTML =
+          '<span class="sticker-emoji">' + esc(emoji) + '</span>' +
+          '<span class="sticker-dl" aria-hidden="true">' + I.download + '</span>';
+        img.replaceWith(btn);
+        continue;
+      }
       img.dataset.src = img.dataset.path;
       img.removeAttribute('src');
       img.classList.remove('ok');

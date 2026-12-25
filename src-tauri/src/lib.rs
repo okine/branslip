@@ -1,9 +1,45 @@
 use std::collections::HashMap;
 use std::fs;
-use std::io::{BufWriter, ErrorKind, Write};
+use std::io::{BufWriter, ErrorKind, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
+
+const MAX_EXTERNAL_MD_BYTES: u64 = 5 * 1024 * 1024;
+const MAX_EXTERNAL_IMG_BYTES: u64 = 20 * 1024 * 1024;
+
+#[derive(serde::Serialize)]
+struct PendingExternalFile {
+    name: String,
+    path: String,
+    text: String,
+    truncated: bool,
+    bytes: u64,
+}
+
+static PENDING_OPEN_PATH: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+
+fn pending_open_path() -> &'static Mutex<Option<String>> {
+    PENDING_OPEN_PATH.get_or_init(|| Mutex::new(None))
+}
+
+/* 桌面端通过系统「打开方式」或命令行参数启动时，捕获首个真实文件路径。 */
+#[cfg(not(target_os = "android"))]
+fn capture_cli_open_file() {
+    for arg in std::env::args().skip(1) {
+        if arg.is_empty() || arg.starts_with('-') {
+            continue;
+        }
+        let p = PathBuf::from(&arg);
+        if p.is_file() {
+            let resolved = fs::canonicalize(&p).unwrap_or(p);
+            if let Ok(mut guard) = pending_open_path().lock() {
+                *guard = Some(resolved.to_string_lossy().into_owned());
+            }
+            break;
+        }
+    }
+}
 
 #[derive(serde::Serialize)]
 struct DirEntry {
@@ -442,6 +478,77 @@ async fn zip_writer_close(id: u64) -> Result<u64, String> {
     .map_err(|e| e.to_string())?
 }
 
+/* 桌面端：拉取并清空待预览的外部 Markdown 文件（最多读 5 MB，防止超大文件卡死 WebView）。 */
+#[tauri::command]
+async fn take_pending_open_file() -> Result<Option<PendingExternalFile>, String> {
+    let path_opt = {
+        let mut guard = pending_open_path().lock().map_err(|e| e.to_string())?;
+        guard.take()
+    };
+    let Some(path_str) = path_opt else {
+        return Ok(None);
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        let p = PathBuf::from(&path_str);
+        let meta = fs::metadata(&p).map_err(|e| format!("无法读取文件信息：{}", e))?;
+        let total_bytes = meta.len();
+        let file = fs::File::open(&p).map_err(|e| format!("无法打开文件：{}", e))?;
+        let mut buf = Vec::new();
+        file.take(MAX_EXTERNAL_MD_BYTES + 1)
+            .read_to_end(&mut buf)
+            .map_err(|e| format!("读取文件失败：{}", e))?;
+        let truncated = buf.len() as u64 > MAX_EXTERNAL_MD_BYTES;
+        if truncated {
+            buf.truncate(MAX_EXTERNAL_MD_BYTES as usize);
+        }
+        let text = String::from_utf8_lossy(&buf).into_owned();
+        let name = p
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "未命名.md".into());
+        Ok(Some(PendingExternalFile {
+            name,
+            path: path_str,
+            text,
+            truncated,
+            bytes: total_bytes,
+        }))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/* 桌面端：只读加载外部 Markdown 同目录（或子目录）下的相对路径图片，禁止越界目录穿越。 */
+#[tauri::command]
+async fn read_external_image_b64(base_file: String, rel: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        use base64::Engine;
+        let base_p = PathBuf::from(&base_file);
+        let parent = base_p
+            .parent()
+            .ok_or_else(|| "无法解析文档所在目录".to_string())?;
+        let parent_str = parent.to_string_lossy().into_owned();
+        let target = safe_join(&parent_str, &rel)?;
+        let ext = target
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        if !matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "svg") {
+            return Err("不支持的图片类型".into());
+        }
+        let meta = fs::metadata(&target).map_err(|e| e.to_string())?;
+        if meta.len() > MAX_EXTERNAL_IMG_BYTES {
+            return Err("图片过大".into());
+        }
+        let bytes = fs::read(&target).map_err(|e| e.to_string())?;
+        Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 /* 兜底退出：窗口销毁被 ACL 拒绝时（少见，但真发生过），
    直接用 AppHandle 退出进程，保证"确认关闭"一定关得掉。 */
 #[tauri::command]
@@ -451,6 +558,9 @@ fn quit_app(app: tauri::AppHandle) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    #[cfg(not(target_os = "android"))]
+    capture_cli_open_file();
+
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
@@ -458,7 +568,8 @@ pub fn run() {
             list_dir, read_text, write_text, read_bytes_b64,
             write_bytes, mkdir, exists, remove_entry, rename_path,
             open_folder, default_storage_dir, can_write_dir, copy_dir_tree,
-            zip_writer_open, zip_writer_append, zip_writer_close, quit_app
+            zip_writer_open, zip_writer_append, zip_writer_close,
+            take_pending_open_file, read_external_image_b64, quit_app
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

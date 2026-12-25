@@ -1025,6 +1025,7 @@ export function openThreadPage(entryId) {
           '" data-thread-node="' + n.id + '">打开</button>' +
       '</div>' +
       '<div class="thread-body" data-thread-body>' + html + '</div>' +
+      '<button type="button" class="thread-toggle" data-thread-toggle></button>' +
     '</div>';
   };
 
@@ -1042,6 +1043,7 @@ export function openThreadPage(entryId) {
         '<div class="thread-body" data-thread-body>' +
           renderEntryBody({ text: stripQuoteHeader(self.text) }).html +
         '</div>' +
+        '<button type="button" class="thread-toggle" data-thread-toggle></button>' +
       '</div>' +
       '<div class="rel-group">' +
         '<div class="rel-group-head">' +
@@ -1073,6 +1075,12 @@ export function openThreadPage(entryId) {
     onEvent: (ev, api) => {
       const kb = ev.target.closest('[data-thread-kind]');
       if (kb) { kind = kb.dataset.threadKind; api.redraw(); return; }
+      const tog = ev.target.closest('[data-thread-toggle]');
+      if (tog) {
+        const body = tog.previousElementSibling;
+        if (body && body.classList.contains('collapsible')) body.classList.toggle('expanded');
+        return;
+      }
       const body = ev.target.closest('[data-thread-body].collapsible');
       if (body) { body.classList.toggle('expanded'); return; }
       const go = ev.target.closest('[data-thread-goto]');
