@@ -89,11 +89,33 @@ function senderNameOf(raw) {
   return s;
 }
 
+const MIN_VALID_QQ_MS = Date.UTC(1970, 1, 1);
+
+function parseQQTimestamp(raw) {
+  if (raw == null || raw === '') return null;
+  if (typeof raw === 'number') {
+    if (!Number.isFinite(raw) || raw <= 0) return null;
+    const ms = raw < 1e11 ? raw * 1000 : raw;
+    return ms >= MIN_VALID_QQ_MS ? ms : null;
+  }
+  const s = String(raw).trim();
+  if (!s) return null;
+  if (/^-?\d+(?:\.\d+)?$/.test(s)) {
+    const num = Number(s);
+    if (!Number.isFinite(num) || num <= 0) return null;
+    const ms = num < 1e11 ? num * 1000 : num;
+    return ms >= MIN_VALID_QQ_MS ? ms : null;
+  }
+  const parsed = Date.parse(s);
+  return (Number.isFinite(parsed) && parsed >= MIN_VALID_QQ_MS) ? parsed : null;
+}
+
 function messagesToEntries(messages) {
   const entries = [];
   const byId = new Map();
   const senders = new Set();
   const tz = -new Date().getTimezoneOffset();
+  let lastValidTs = null;
 
   /* 第一遍：造 entry，记录回复关系 */
   for (const msg of messages) {
@@ -110,11 +132,19 @@ function messagesToEntries(messages) {
 
     if (senderName) senders.add(senderName);
 
+    let ts = parseQQTimestamp(msg.timestamp);
+    if (ts != null) {
+      lastValidTs = ts;
+    } else if (lastValidTs != null) {
+      lastValidTs += 1;
+      ts = lastValidTs;
+    }
+
     const entry = {
       id: uid(),
       /* QQ 系统消息用 ::system 块保存，重载后仍能按服务消息渲染 */
       text: isSystem ? (':::system\n' + text.trim() + '\n:::') : text,
-      createdAt: Number(msg.timestamp) || 0,
+      createdAt: ts,
       edited: false,
       editedAt: null,
       _tzOffset: tz,
@@ -126,6 +156,18 @@ function messagesToEntries(messages) {
 
     const replyData = findReplyData(msg);
     if (replyData) entry._replyData = replyData;
+  }
+
+  /* 补齐开头缺失时间戳的消息：沿用第一条有效时间戳，避免落入 1970-01-01 */
+  const firstValid = entries.find(e => e.createdAt != null);
+  const fallbackBase = firstValid ? firstValid.createdAt : Date.now();
+  let leadMissing = 0;
+  for (const e of entries) {
+    if (e.createdAt == null) leadMissing++;
+    else break;
+  }
+  for (let i = 0; i < leadMissing; i++) {
+    entries[i].createdAt = Math.max(MIN_VALID_QQ_MS, fallbackBase - (leadMissing - i));
   }
 
   /* 第二遍：回复解析 + 发送者前缀 */

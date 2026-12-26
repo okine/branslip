@@ -20,11 +20,13 @@ import { openTimelinePanel } from './timeline.js';
 import { readTimeline } from './io.js';
 import { monthKeyFromFile, loadSpecificMonth } from './loader.js';
 import { jumpToRow } from './entries-jump.js';
-import { dayKey, dayKeyNum, fmtDay, fmtDayOfEntry, fmtTimeOfEntry, dayKeyOfEntry, monthFileName } from './format.js';
+import { dayKey, dayKeyNum, fmtDay, fmtDayOfEntry, fmtTimeOfEntry, dayKeyOfEntry, monthKeyOfEntry, monthKeyFromDayKey, monthFileName } from './format.js';
 import { isReplyMessage, parseAltHeader, stripQuoteHeader, stripImages } from './md.js';
 
 let dateJumpTimer = null;
+let dateJumpHovered = false;
 let dateMenuClose = null;
+const DATE_JUMP_HIDE_MS = 1800;
 
 /* ---------- 滚动时同步 chip ---------- */
 
@@ -43,30 +45,36 @@ function currentMidDay(preScRect) {
   return cur;
 }
 
-/* 视口里"最新"的一条记录（按记录顺序取最靠下的可见行）。
-   日期 chip 以前依赖 day-chip，只有日期变化处才有，所以同一天内滚动
-   常常看不到；这里直接读可见行，任何滚动都能给出当前日期。 */
-function latestVisibleEntry(preScRect) {
+/* 视口顶部第一条可见记录（二分查找 O(log N)，避免每帧线性扫全表）。
+   直接读可见行，同一天内滚动也能立刻给出当前日期，且与顶部 day-chip 对齐。 */
+function visibleEntry(preScRect) {
   const sc = $('#entriesScroll');
   if (!sc) return null;
   const rows = sc.querySelectorAll('.entry-row[data-eid]');
   if (!rows.length) return null;
   const scRect = preScRect || sc.getBoundingClientRect();
-  let latest = null;
-  for (const row of rows) {
-    const r = row.getBoundingClientRect();
-    if (r.bottom <= scRect.top + 1) continue;   /* 完全在视口上方 */
-    if (r.top >= scRect.bottom) break;          /* 下面的行不用看了 */
-    const hit = Store.entry(row.dataset.eid);
-    if (hit && hit.e) latest = hit.e;
+  let lo = 0, hi = rows.length - 1, hitIdx = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const r = rows[mid].getBoundingClientRect();
+    if (r.bottom <= scRect.top + 1) {
+      lo = mid + 1;
+    } else {
+      hitIdx = mid;
+      hi = mid - 1;
+    }
   }
-  return latest;
+  if (hitIdx < 0) return null;
+  const row = rows[hitIdx];
+  if (row.getBoundingClientRect().top >= scRect.bottom) return null;
+  const hit = Store.entry(row.dataset.eid);
+  return (hit && hit.e) ? hit.e : null;
 }
 
 function currentDateInfo(preScRect) {
-  const e = latestVisibleEntry(preScRect);
+  const e = visibleEntry(preScRect);
   if (e) {
-    return { day: dayKeyOfEntry(e), text: fmtDay(e.createdAt) };
+    return { day: dayKeyOfEntry(e), text: fmtDayOfEntry(e) };
   }
   /* 兜底：没有可见行时（空列表/加载中）仍按日期分隔条定位 */
   const chip = currentMidDay(preScRect);
@@ -78,14 +86,21 @@ export function measureDateInfo(preScRect) {
   return currentDateInfo(preScRect);
 }
 
+function scheduleHideDateJump(jump) {
+  clearTimeout(dateJumpTimer);
+  if (dateJumpHovered) return;
+  dateJumpTimer = setTimeout(() => {
+    if (!dateJumpHovered) jump.classList.remove('on');
+  }, DATE_JUMP_HIDE_MS);
+}
+
 export function applyDateJump(info) {
   const jump = $('#dateJump'); if (!jump) return;
   if (!info) { jump.classList.remove('on'); return; }
   jump.textContent = info.text;
   jump.dataset.day = info.day;
   jump.classList.add('on');
-  clearTimeout(dateJumpTimer);
-  dateJumpTimer = setTimeout(() => jump.classList.remove('on'), 1200);
+  scheduleHideDateJump(jump);
 }
 
 export function updateDateJump() {
@@ -120,7 +135,7 @@ function conversationItems(n) {
 }
 
 function currentChatEntry(items) {
-  const visible = latestVisibleEntry();
+  const visible = visibleEntry();
   if (!visible) return null;
   let best = null;
   for (const it of items) {
@@ -302,50 +317,131 @@ export function openDatePicker() {
       lm.textContent = mk + ' · 加载中…';
       try {
         await loadSpecificMonth(n, mk, false);
-        const firstInMonth = n.entries.find(e => dayKeyOfEntry(e).startsWith(mk));
+        const firstInMonth = n.entries.find(e => monthKeyOfEntry(e) === mk);
         if (firstInMonth) {
           close();
           jumpToRow(n, firstInMonth.id);
         } else {
-          toast(mk + ' 月没有可跳转的记录');
+          /* 该月文件为空时，回退到距离该月 1 日最近的较晚有记录日期 */
+          const y = +mk.slice(0, 4), m = +mk.slice(5, 7) - 1;
+          const res = await resolveDateJumpTarget(n, y + '-' + m + '-1');
           close();
+          if (res.entry) {
+            jumpToRow(n, res.entry.id);
+            toast(mk + ' 月无记录，已跳到 ' + fmtDayOfEntry(res.entry));
+          } else {
+            toast(mk + ' 月及之后没有可跳转的记录');
+          }
         }
       } catch (e) {
+        lm.disabled = false;
+        lm.textContent = mk + ' · 按需加载';
         toast('加载月份失败：' + ((e && e.message) || e));
       }
       return;
     }
     const day = ev.target.closest('[data-day]');
-    if (day) { jumpToDay(sc, day.dataset.day); return; }
+    if (day) { close(); jumpToDay(sc, day.dataset.day); return; }
     const chatItem = ev.target.closest('[data-eid]');
     if (chatItem) {
       jumpToRow(n, chatItem.dataset.eid);
     }
   });
 
-  /* "选择日期"按钮 → 系统日期选择器 */
+  /* "选择日期"按钮 → 自定义日历选择器 */
   menu.querySelector('[data-open-calendar]').addEventListener('click', ev => {
     ev.stopPropagation();
     close();
     openCustomCalendar(sc, curDay);
   });
 
-  /* 点击外部关闭 —— 用 signal 绑定，close 时一起摘掉 */
+  /* 点击外部关闭 —— 用 signal 绑定，close 时一起摘掉。
+     注意：绝不绑 pointerleave，否则触屏抬手会先于 click 销毁菜单，
+     导致「选择日期」和列表项全部点不开。 */
   wireOutsideClose(menu, close, ac.signal, t => t.id === 'dateJump');
-
-  /* 跳转后不关闭；鼠标离开面板再关闭 */
-  menu.addEventListener('pointerleave', close, { signal: ac.signal });
 }
 
 
-/* ---------- 跳到某天 ---------- */
+/* ---------- 跳到某天（无消息时跳到最近的较晚有消息日期） ---------- */
+
+/**
+ * 在已有条目数组里查找目标日期：
+ *  - 目标当天有记录 → 返回当天第一条（exact: true）
+ *  - 目标当天无记录 → 返回距离最近的较晚有记录日期的第一条（exact: false）
+ *  - 目标日及之后都无记录 → entry: null
+ */
+export function findJumpTarget(entries, targetKey) {
+  if (!Array.isArray(entries) || !entries.length) return { entry: null, exact: false };
+  const targetNum = dayKeyNum(targetKey);
+  if (!Number.isFinite(targetNum)) return { entry: null, exact: false };
+  let later = null;
+  let laterNum = Infinity;
+  for (const e of entries) {
+    const dn = dayKeyNum(dayKeyOfEntry(e));
+    if (!Number.isFinite(dn)) continue;
+    if (dn === targetNum) return { entry: e, exact: true };
+    if (dn > targetNum && dn < laterNum) {
+      later = e;
+      laterNum = dn;
+    }
+  }
+  return later ? { entry: later, exact: false } : { entry: null, exact: false };
+}
+
+/**
+ * 懒加载感知的日期解析：按需读取目标月（含相邻跨时区兜底月）；
+ * 若当天无记录，则沿盘上未加载月份升序找到真正距离最近的较晚有记录日期。
+ */
+export async function resolveDateJumpTarget(node, key, loadMonthFn = loadSpecificMonth) {
+  if (!node) return { entry: null, exact: false };
+  const targetNum = dayKeyNum(key);
+  const mk = monthKeyFromDayKey(key);
+  if (!Number.isFinite(targetNum) || !mk) return { entry: null, exact: false };
+
+  if (node._allLoaded === false) {
+    const isLoaded = fn => !!(node._loadedFiles && node._loadedFiles.has(fn));
+    const files = Array.isArray(node._entryFiles) ? node._entryFiles : [];
+
+    /* 1. 先按需加载目标月及前后相邻月（覆盖跨时区边界与 _记录.md） */
+    try { await loadMonthFn(node, mk, true); } catch (e) {}
+
+    let hit = findJumpTarget(node.entries, key);
+    if (hit.exact) return hit;
+
+    /* 2. 目标日无记录：如果磁盘上在 [mk, 当前已找到较晚月] 之间还有未加载月份，
+          按时间升序逐月按需加载，一找到有效较晚记录就停。 */
+    let upperMk = hit.entry ? monthKeyOfEntry(hit.entry) : null;
+    for (const fn of files) {
+      if (isLoaded(fn)) continue;
+      const fm = monthKeyFromFile(fn);
+      if (!fm) continue;
+      if (fm < mk) continue;
+      if (upperMk && fm > upperMk) break;
+      try { await loadMonthFn(node, fm, false); } catch (e) {}
+      hit = findJumpTarget(node.entries, key);
+      if (hit.exact) return hit;
+      if (hit.entry) {
+        const foundMk = monthKeyOfEntry(hit.entry);
+        upperMk = foundMk;
+        if (foundMk <= fm) return hit;
+      }
+    }
+    return hit;
+  }
+
+  return findJumpTarget(node.entries, key);
+}
 
 function jumpToDay(sc, key) {
   const n = Store.node(Store.ui.selectedId);
   if (!n) return;
-  const target = n.entries.find(e => dayKeyOfEntry(e) === key);
-  if (target) jumpToRow(n, target.id);
-  else toast('那天没有记录');
+  const hit = findJumpTarget(n.entries, key);
+  if (hit.entry) {
+    jumpToRow(n, hit.entry.id);
+    if (!hit.exact) toast('那天没有记录，已跳到 ' + fmtDayOfEntry(hit.entry));
+  } else {
+    toast('那天及之后没有记录');
+  }
 }
 
 async function openCustomCalendar(sc, currentDayKey) {
@@ -377,26 +473,29 @@ async function pickDayAndJump(sc, key) {
   const n = Store.node(Store.ui.selectedId);
   if (!n) { toast('还没有任何记录'); return; }
 
-  /* 懒加载模式：目标月份还没读进内存时，先按需加载该月（含跨时区相邻月） */
-  const mk = String(key || '').slice(0, 7);
-  if (mk && n._allLoaded === false && !(n._loadedFiles && n._loadedFiles.has(monthFileName(mk)))) {
-    try { await loadSpecificMonth(n, mk, true); } catch (e) {}
-  }
-
-  if (!n.entries.length) { toast('还没有任何记录'); return; }
-
-  const first = n.entries[0];
-  /* 早于第一条记录 → 跳到第一条 */
-  if (dayKeyNum(key) < dayKeyNum(dayKeyOfEntry(first))) {
-    jumpToRow(n, first.id);
-    toast('已跳到最早记录');
+  const res = await resolveDateJumpTarget(n, key);
+  if (res.entry) {
+    jumpToRow(n, res.entry.id);
+    if (!res.exact) toast('那天没有记录，已跳到 ' + fmtDayOfEntry(res.entry));
     return;
   }
 
-  const target = n.entries.find(e => dayKeyOfEntry(e) === key);
-  if (target) jumpToRow(n, target.id);
-  else toast('那天没有记录');
+  if (!n.entries.length) toast('还没有任何记录');
+  else toast('那天及之后没有记录');
 }
 /* ---------- 事件绑定（模块加载时执行一次） ---------- */
 
-$('#dateJump').addEventListener('click', openDatePicker);
+const dateJumpEl = $('#dateJump');
+if (dateJumpEl) {
+  dateJumpEl.addEventListener('click', openDatePicker);
+  dateJumpEl.addEventListener('pointerenter', ev => {
+    if (ev.pointerType && ev.pointerType !== 'mouse') return;
+    dateJumpHovered = true;
+    clearTimeout(dateJumpTimer);
+  });
+  dateJumpEl.addEventListener('pointerleave', ev => {
+    if (ev.pointerType && ev.pointerType !== 'mouse') return;
+    dateJumpHovered = false;
+    if (dateJumpEl.classList.contains('on')) scheduleHideDateJump(dateJumpEl);
+  });
+}

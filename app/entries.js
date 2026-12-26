@@ -424,6 +424,7 @@ function renderEntriesAround(n, targetId) {
   renderPins();
   rebuildPinRowMap();
   updateScrollBtn();
+  updateTopCount();
 
   requestAnimationFrame(() => {
     let el = box.querySelector('[data-eid="' + targetId + '"]');

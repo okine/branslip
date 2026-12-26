@@ -251,6 +251,15 @@ function monthKey(ts) {
   return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0');
 }
 
+/* 'YYYY-M-D'（M 从 0 起，如 '2025-2-5'）→ 'YYYY-MM'（如 '2025-03'） */
+function monthKeyFromDayKey(k) {
+  const m = /^(\d{4})-(\d{1,2})-(\d{1,2})$/.exec(String(k || ''));
+  if (!m) return null;
+  const y = +m[1], mon = +m[2] + 1;
+  if (!Number.isFinite(y) || mon < 1 || mon > 12) return null;
+  return String(y).padStart(4, '0') + '-' + String(mon).padStart(2, '0');
+}
+
 /* ============================================================
  * 条目自己的时区（身份层）—— 月份/日期归属必须以它为准
  * ============================================================
@@ -368,6 +377,7 @@ export {
   dayKey,
   fmtDay,
   monthKey,
+  monthKeyFromDayKey,
   /* 条目级（按条目自己的时区归属）—— 写入月文件 / 日期分组必须用这两个 */
   monthKeyOfEntry,
   dayKeyOfEntry,

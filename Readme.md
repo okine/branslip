@@ -1,5 +1,5 @@
 # 时枝笺 · BRANSLIP
-> 一个本地优先、纯文本 Markdown 存储的聊天式记录本 · v10.6.5。
+> 一个本地优先、纯文本 Markdown 存储的聊天式记录本 · v10.7.5。
 > 支持浏览器网页版（Chrome / Edge）、Windows 桌面版与 Android 客户端。
 > 多级话题、时间戳、聊天式气泡；数据以纯文本存在你选的文件夹里。
 
@@ -240,7 +240,7 @@ npx tauri build
 ```
 
 - 构建产物位置：
-  - **NSIS 安装包**：`src-tauri/target/release/bundle/nsis/时枝笺_10.6.5_x64-setup.exe`
+  - **NSIS 安装包**：`src-tauri/target/release/bundle/nsis/时枝笺_10.7.5_x64-setup.exe`
   - **独立主程序**：`src-tauri/target/release/shizhijian.exe`（免安装单文件，可直接复制并重命名为 `时枝笺.exe` 使用）
 
 #### 3. 构建 Android 客户端（`.apk`）

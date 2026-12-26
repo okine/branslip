@@ -31,7 +31,11 @@ const MON = ['1 月','2 月','3 月','4 月','5 月','6 月',
 
 
 function parseDayKey(k) {
-  const [y, m, d] = String(k).split('-').map(Number);
+  const [y, m, d] = String(k || '').split('-').map(Number);
+  if (!Number.isFinite(y) || !Number.isFinite(m) || m < 0 || m > 11 || !Number.isFinite(d) || d < 1 || d > 31) {
+    const now = new Date();
+    return { y: now.getFullYear(), m: now.getMonth(), d: now.getDate() };
+  }
   return { y, m, d };
 }
 

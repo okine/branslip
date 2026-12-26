@@ -357,6 +357,9 @@ export function pickItPage() {
 
 /*-----------------------时之箭----------------------*/
 
+/* 过滤缺失/损坏导致的 Unix 纪元零点（1970-01-01，如缺时间戳记录 0ms/1ms 或 _记录-1970-01.md） */
+const MIN_VALID_ARROW_MS = Date.UTC(1970, 1, 1);
+
 function monthRangeMs(mk, nowMs) {
   const m = /^(\d{4})-(\d{2})$/.exec(String(mk || ''));
   if (!m) return null;
@@ -364,6 +367,7 @@ function monthRangeMs(mk, nowMs) {
   const start = new Date(y, mon - 1, 1).getTime();
   const end = Math.min(nowMs, new Date(y, mon, 1).getTime() - 1);
   if (!Number.isFinite(start) || !Number.isFinite(end)) return null;
+  if (start < MIN_VALID_ARROW_MS) return null;
   return { start, end: Math.max(start, end) };
 }
 
@@ -384,10 +388,18 @@ export function collectTimeArrowTopics(rootChildren, nowMs = Date.now()) {
       if (!n) return;
       if (Array.isArray(n.entries) && n.entries.length) {
         hasData = true;
-        const first = n.entries[0].createdAt;
-        const last = n.entries[n.entries.length - 1].createdAt;
-        if (Number.isFinite(first) && first > 0) minMs = Math.min(minMs, first);
-        if (Number.isFinite(last) && last > 0) maxMs = Math.max(maxMs, last);
+        let first = null;
+        for (let i = 0; i < n.entries.length; i++) {
+          const ts = n.entries[i].createdAt;
+          if (Number.isFinite(ts) && ts >= MIN_VALID_ARROW_MS) { first = ts; break; }
+        }
+        let last = null;
+        for (let i = n.entries.length - 1; i >= 0; i--) {
+          const ts = n.entries[i].createdAt;
+          if (Number.isFinite(ts) && ts >= MIN_VALID_ARROW_MS) { last = ts; break; }
+        }
+        if (first != null) minMs = Math.min(minMs, first);
+        if (last != null) maxMs = Math.max(maxMs, last);
       }
       if (Array.isArray(n._entryFiles) && n._entryFiles.length) {
         hasData = true;
@@ -406,7 +418,7 @@ export function collectTimeArrowTopics(rootChildren, nowMs = Date.now()) {
     if (!hasData) continue;
 
     const tidMs = root.topicId ? parseStamp(root.topicId) : null;
-    const validTid = Number.isFinite(tidMs) && tidMs > 0 ? tidMs : null;
+    const validTid = Number.isFinite(tidMs) && tidMs >= MIN_VALID_ARROW_MS ? tidMs : null;
 
     let startMs = Number.isFinite(minMs) ? minMs : validTid;
     if (validTid != null && startMs != null) startMs = Math.min(startMs, validTid);

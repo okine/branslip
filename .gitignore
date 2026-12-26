@@ -27,3 +27,6 @@ Thumbs.db
 # 日志
 *.log
 npm-debug.log*
+
+# 本地草案文档（不提交到仓库）
+Readme_draft.md
